@@ -1,0 +1,30 @@
+name: 🐛 Bug report
+description: Something did not work as documented
+title: "[Bug]: "
+labels: ["bug"]
+type: Bug
+assignees: ["Franklyn-R-Silva"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! Only the first box is required.
+        For a security problem, do not open an issue: see SECURITY.md.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What you expected and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: The error and stack trace, if you have them. Remove keys and secrets.
+      render: text
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: Package, Flutter, platform and OS version, Supabase Cloud or self-hosted.
