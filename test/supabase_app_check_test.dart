@@ -333,6 +333,48 @@ void main() {
     });
   });
 
+  group('TurnstileProvider', () {
+    clockTest('exchanges the Turnstile token with its challenge', () async {
+      final backend = FakeBackend();
+      final provider = FakeProvider([const TurnstileToken('turnstile')]);
+
+      await appCheck(backend, provider, appVersion: '42').get(todos);
+
+      expect(provider.challenges, ['challenge-1']);
+      expect(jsonDecode(backend.exchanges.single.body), {
+        'challenge': 'challenge-1',
+        'appVersion': '42',
+        'platform': 'web',
+        'turnstileToken': 'turnstile',
+      });
+      expect(headers(backend.appRequests), ['token-1']);
+    });
+
+    clockTest('a limited-use token is a web exchange too', () async {
+      final backend = FakeBackend();
+      final provider = FakeProvider([const TurnstileToken('turnstile')]);
+
+      expect(
+        await appCheck(backend, provider).getLimitedUseToken(),
+        'token-1',
+      );
+
+      expect(jsonDecode(backend.exchanges.single.body), {
+        'challenge': 'challenge-1',
+        'limitedUse': true,
+        'platform': 'web',
+        'turnstileToken': 'turnstile',
+      });
+    });
+
+    test('needs a browser', () {
+      expect(
+        const TurnstileProvider(siteKey: 'site-key').attest(challenge),
+        throwsUnsupportedError,
+      );
+    });
+  });
+
   group('SupabaseAppCheck', () {
     setUp(() => now = DateTime.utc(2026, 12, 4, 12));
 

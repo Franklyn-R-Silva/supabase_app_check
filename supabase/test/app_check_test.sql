@@ -264,10 +264,11 @@ begin
              and expires_at = now() + interval '1 hour') = 1,
          'one row, its hash, valid for an hour';
   assert app_check.issue_token('com.example.app', 'ios', interval '5 minutes') <> v_token, 'tokens differ';
+  assert app_check.issue_token('app.example.com', 'web') <> v_token, 'web is a platform';
 
   perform test.expect_error($q$select app_check.issue_token(null, 'android')$q$, '22023');
   perform test.expect_error($q$select app_check.issue_token('', 'android')$q$, '22023');
-  perform test.expect_error($q$select app_check.issue_token('com.example.app', 'web')$q$, '22023');
+  perform test.expect_error($q$select app_check.issue_token('com.example.app', 'windows')$q$, '22023');
   perform test.expect_error($q$select app_check.issue_token('com.example.app', null)$q$, '22023');
   perform test.expect_error($q$select app_check.issue_token('com.example.app', 'ios', null)$q$, '22023');
   perform test.expect_error($q$select app_check.issue_token('com.example.app', 'ios', interval '0')$q$, '22023');
@@ -318,7 +319,7 @@ declare
 begin
   perform test.act_as('service_role');
   v_token := public.app_check_issue_token('com.example.app', 'ios');
-  perform test.expect_error($q$select public.app_check_issue_token('com.example.app', 'web')$q$, '22023');
+  perform test.expect_error($q$select public.app_check_issue_token('com.example.app', 'windows')$q$, '22023');
   perform test.act_as('postgres');
   assert (select count(*) from app_check.tokens
            where token_hash = sha256(convert_to(v_token, 'UTF8'))

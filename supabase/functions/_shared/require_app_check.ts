@@ -40,10 +40,12 @@ export interface RequireAppCheckOptions {
    * refused, with `limited_use_token_required`.
    */
   consume?: boolean;
+  /**
+   * Added to every response it returns, such as your function's CORS headers:
+   * a browser hides a 401 without them from the app (Flutter web).
+   */
+  headers?: HeadersInit;
 }
-
-const deny = (status: 401 | 503, error: string) =>
-  Response.json({ error }, { status });
 
 /**
  * Returns `null` when the request's `x-app-check` header holds a valid token.
@@ -60,8 +62,11 @@ export async function requireAppCheck(
     fetch = globalThis.fetch,
     now = Date.now(),
     consume = false,
+    headers,
   }: RequireAppCheckOptions = {},
 ): Promise<Response | null> {
+  const deny = (status: 401 | 503, error: string) =>
+    Response.json({ error }, { status, headers });
   // Not app_check_required, which tells the app to drop its normal token.
   const required = consume
     ? "limited_use_token_required"

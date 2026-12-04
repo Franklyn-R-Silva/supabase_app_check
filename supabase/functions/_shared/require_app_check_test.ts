@@ -57,7 +57,7 @@ function fakePostgres(
       }),
       { supabaseUrl: SUPABASE_URL, apiKey: KEY, fetch, now, consume },
     );
-  return { valid, limited, calls, check };
+  return { valid, limited, calls, check, fetch };
 }
 
 async function assertDenied(
@@ -220,4 +220,28 @@ Deno.test("consume: a normal token is refused, even one in the cache", async () 
   assertEquals(db.calls, [token, `consume ${token}`]);
   assertEquals(await db.check(token), null, "still cached for normal checks");
   assertEquals(db.calls.length, 2);
+});
+
+Deno.test("headers, such as the function's CORS headers, go on every refusal", async () => {
+  const cors = { "access-control-allow-origin": "*" };
+  const answers = [Response.json(false), new Response("down", { status: 500 })];
+  const db = fakePostgres(() => answers.shift()!);
+  const check = (token: string, consume: boolean) =>
+    requireAppCheck(
+      new Request(`${SUPABASE_URL}/functions/v1/send-email`, {
+        method: "POST",
+        headers: { "x-app-check": token },
+      }),
+      { supabaseUrl: SUPABASE_URL, apiKey: KEY, fetch: db.fetch, consume, headers: cors },
+    );
+  for (
+    const [response, status, error] of [
+      [await check("", false), 401, "app_check_required"],
+      [await check(newToken(), true), 401, "limited_use_token_required"],
+      [await check(newToken(), false), 503, "app_check_unavailable"],
+    ] as const
+  ) {
+    assertEquals(response?.headers.get("access-control-allow-origin"), "*");
+    await assertDenied(response, status, error);
+  }
 });

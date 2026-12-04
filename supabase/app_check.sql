@@ -88,8 +88,9 @@ begin
   if coalesce(p_app_id, '') = '' then
     raise exception 'app_check.issue_token: app_id is required' using errcode = '22023';
   end if;
+  -- 'web': a Cloudflare Turnstile token, app_id the page's hostname.
   -- 'debug': exchanged for an APP_CHECK_DEBUG_TOKENS entry, app_id 'debug'.
-  if p_platform is null or p_platform not in ('android', 'ios', 'debug') then
+  if p_platform is null or p_platform not in ('android', 'ios', 'web', 'debug') then
     raise exception 'app_check.issue_token: unsupported platform' using errcode = '22023';
   end if;
   if p_ttl is null or p_ttl <= interval '0' or p_ttl > interval '7 days' then

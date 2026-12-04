@@ -1,6 +1,6 @@
 # supabase_app_check
 
-Firebase App Check for Supabase. Your anon (publishable) key ships inside every install of your app, so any script can call your REST API, Storage and Edge Functions as if it were the app. This package makes the app prove that it is your build on a genuine device (Play Integrity on Android, App Attest on iOS), trades that proof for a short-lived App Check token, and sends the token on every Supabase request, so RLS policies and Edge Functions can refuse requests that don't carry one. All of it runs in your own Supabase project: one SQL file, one Edge Function, one Flutter package, no Firebase.
+Firebase App Check for Supabase. Your anon (publishable) key ships inside every install of your app, so any script can call your REST API, Storage and Edge Functions as if it were the app. This package makes the app prove that it is your build on a genuine device (Play Integrity on Android, App Attest on iOS), or, on the web, only that it runs in a real browser ([Cloudflare Turnstile](#web-cloudflare-turnstile)), trades that proof for a short-lived App Check token, and sends the token on every Supabase request, so RLS policies and Edge Functions can refuse requests that don't carry one. All of it runs in your own Supabase project: one SQL file, one Edge Function, one Flutter package, no Firebase.
 
 > **Status:** 0.1.0 in development, not on pub.dev yet. See the [0.1.0 plan](../../issues/1).
 
@@ -22,7 +22,7 @@ any request, x-app-check: <token>  -------------------------------> RLS: (select
 ```
 
 1. **Challenge.** The app asks the `app-check` Edge Function for a challenge: 43 random characters, valid for 5 minutes and for one exchange.
-2. **Attestation.** The app binds the challenge into a platform attestation: a Play Integrity token whose `requestHash` is the challenge's SHA-256, or an App Attest attestation (a new key) or assertion (an attested key) over it.
+2. **Attestation.** The app binds the challenge into a platform attestation: a Play Integrity token whose `requestHash` is the challenge's SHA-256, or an App Attest attestation (a new key) or assertion (an attested key) over it. On the web, a Cloudflare Turnstile token whose `cData` is the challenge.
 3. **Exchange.** The function consumes the challenge, verifies the attestation (with Google's `decodeIntegrityToken` and the verdict, or Apple's certificate chain and the key's counter) and returns an App Check token valid for one hour.
 4. **`x-app-check`.** `SupabaseAppCheck`, the `http.Client` you pass to `Supabase.initialize`, sends the token in the `x-app-check` header and gets a new one 5 minutes before it expires.
 5. **RLS.** `app_check.verified()` reads the header from PostgREST's `request.headers` and looks the token up, so a policy can require it: `using ((select app_check.verified()) and ...)`. [`requireAppCheck()`](#require-app-check-in-your-edge-functions) does the same for Edge Functions.
@@ -31,7 +31,7 @@ Tokens are random strings that Postgres stores as SHA-256 hashes, not signed JWT
 
 ## Setup in ten minutes
 
-You need a Supabase project, the Supabase CLI, and a Flutter app for Android (minSdk 24) or iOS (15 or later). Real devices also need the [Google Cloud and Play Console](#google-cloud-and-play-console) or [Apple](#apple) setup; emulators, simulators and CI use the [debug provider](#debug-provider).
+You need a Supabase project, the Supabase CLI, and a Flutter app for Android (minSdk 24), iOS (15 or later) or the web. Real devices also need the [Google Cloud and Play Console](#google-cloud-and-play-console) or [Apple](#apple) setup, and the web the [Cloudflare](#web-cloudflare-turnstile) one; emulators, simulators and CI use the [debug provider](#debug-provider).
 
 ### Database
 
@@ -75,7 +75,7 @@ await Supabase.initialize(
 );
 ```
 
-PostgREST, Storage, Functions and Auth requests to your project now carry the `x-app-check` header. It uses Play Integrity on Android, which needs `cloudProjectNumber`, and App Attest on iOS; web and desktop send no header. How it gets, refreshes and retries the token: [Flutter client](#flutter-client).
+PostgREST, Storage, Functions and Auth requests to your project now carry the `x-app-check` header. It uses Play Integrity on Android, which needs `cloudProjectNumber`, App Attest on iOS, and Cloudflare Turnstile on the web when you pass `turnstileSiteKey` ([Web](#web-cloudflare-turnstile)); desktop sends no header. How it gets, refreshes and retries the token: [Flutter client](#flutter-client).
 
 The package depends on `http`, not on `supabase_flutter`, so it does not pin your `supabase_flutter` version (older versions name the key `anonKey`).
 
@@ -123,6 +123,37 @@ App Attest needs no server credentials: the function checks attestations against
 
    Each device's next exchange then gets `401 unknown_key`, and the client attests a new key, which must pass in the new environment. Tokens already issued stay valid until they expire, within the hour.
 
+## Web (Cloudflare Turnstile)
+
+> [!WARNING]
+> **On the web, App Check proves a real browser, not your app.** Anyone can open your web app, read its site key and publishable key, and call your API from that browser's console, or have a script drive a real browser. Turnstile keeps out plain scripts and most bots; it does not stop a person, or a service that solves challenges in real browsers. A web token passes every policy and `requireAppCheck()` call that an Android or iOS token passes.
+
+Flutter web cannot use Play Integrity or App Attest. Instead, the app gets a [Cloudflare Turnstile](https://developers.cloudflare.com/turnstile/) token (free, usually without a visible challenge) bound to the challenge, and the exchange checks it with Turnstile's siteverify API.
+
+1. **Widget.** In the Cloudflare dashboard, Turnstile > Add widget. It needs a Cloudflare account, not a domain on Cloudflare.
+   - **Hostnames:** the hostnames your web app is served from, such as `app.example.com` (up to 10 on the free plan). Cloudflare runs the widget nowhere else, and the hostname becomes the tokens' `app_id`. Keep `localhost` out of the production widget, as Cloudflare advises; use a second widget for development.
+   - **Widget mode:** Managed (recommended by Cloudflare: a checkbox only for visitors it finds suspicious), Non-Interactive or Invisible (never a checkbox).
+   - **Region:** Rest of World. The provider loads Cloudflare's script from `challenges.cloudflare.com`, which China-region widgets do not use.
+2. **Secret key** to the function, then redeploy it: `supabase secrets set TURNSTILE_SECRET_KEY=<secret key>`. Without it, every web exchange is a 503 whose log names it.
+3. **Site key** to the app. It is public:
+
+   ```dart
+   SupabaseAppCheck.initialize(
+     url: supabaseUrl,
+     publishableKey: supabaseKey,
+     cloudProjectNumber: 123456789012, // Android
+     turnstileSiteKey: '0x4AAAAAAA...', // web
+   );
+   ```
+
+**What happens.** `TurnstileProvider` loads Cloudflare's `api.js` (unless the page already has), renders a widget with the challenge as its `cData` at the bottom of the page, above the Flutter view, with `appearance: interaction-only`, so it shows only when Cloudflare wants a click, and removes it once it has a token, an error, or after 15 seconds. `getLimitedUseToken()` works the same way, with a new widget run for each token. A visitor who must click has those 15 seconds; after that the request goes without the header and the client tries again after its [back-off](#flutter-client). The exchange consumes the challenge, asks siteverify about the token (5 seconds at most) and checks that its `cData` is that challenge: a token gets one App Check token, for the exchange it was made for. Web tokens have `platform` `web`; revoke them with `delete from app_check.tokens where platform = 'web';` or `where app_id = 'app.example.com'`.
+
+**Browsers ask first (CORS).** The `app-check` function answers browser preflights itself, and the Data API and Storage allow any request header, `x-app-check` included ([Supabase's gateway CORS](https://supabase.com/docs/guides/self-hosting/self-hosted-envoy), which matches the platform's). Your own Edge Functions decide for themselves: add `x-app-check` to their `Access-Control-Allow-Headers`, or browsers never send it, and pass your CORS headers to `requireAppCheck(req, { headers: corsHeaders })` (with `consume: true` too), or the browser hides its 401 from the app.
+
+**Content Security Policy.** If your page sets one, allow `https://challenges.cloudflare.com` in `script-src` and `frame-src` ([Cloudflare's CSP page](https://developers.cloudflare.com/turnstile/reference/content-security-policy/)).
+
+**Testing.** Cloudflare's test keys give a dummy token that siteverify passes without any `cData`, so the exchange refuses it with `challenge_mismatch`. Use the [debug provider](#debug-provider) for local runs and CI, and try Turnstile with a development widget whose hostnames include `localhost`.
+
 ## Recipes
 
 ### RLS policies
@@ -167,6 +198,8 @@ Deno.serve(async (req) => {
 | 401 | `{"error":"app_check_required"}` | No token, or one that was never issued, has expired or was revoked. | Get a new token. |
 | 401 | `{"error":"limited_use_token_required"}` | With `{ consume: true }`: no token, or not an unused, unexpired [limited-use token](#limited-use-tokens-for-sensitive-calls). | Get a new limited-use token. |
 | 503 | `{"error":"app_check_unavailable"}` | The token could not be checked: database or network down, `app_check.sql` not installed. | Keep the token and retry later. |
+
+`{ headers }` adds headers to each of these responses, such as your function's CORS headers for [Flutter web](#web-cloudflare-turnstile).
 
 The token is checked by `app_check.verified()` itself, through `public.app_check_verified()` over the Data API, with `SUPABASE_URL` and the project's publishable key (`SUPABASE_PUBLISHABLE_KEYS`, or the legacy `SUPABASE_ANON_KEY`), which every Edge Function already has: no database driver and no extra secret.
 
@@ -271,9 +304,9 @@ A policy with `(select app_check.verified())` refuses every request without a to
 
 | Column | Values |
 | --- | --- |
-| `platform` | `android`, `ios`, `debug`, or `unknown` for a body without one of them (a 400 or a 413). |
-| `app_version` | Android: the `versionCode` from Google's verdict, also when the verdict is rejected; `unknown` when Google was not asked or the verdict is `UNEVALUATED`. iOS and debug: the `appVersion` the app sent (see [Flutter client](#flutter-client)), only once verified, so a rejected client cannot fill the table with values of its choosing; `unknown` otherwise. |
-| `verdict` | `verified` (Android, iOS), `debug`, `rejected:<reason>` with the 400, 401 or 413 `error` of the [HTTP contract](#http-contract), or `unavailable` for a 503 (Google, the database or a secret), so outages show up. |
+| `platform` | `android`, `ios`, `web`, `debug`, or `unknown` for a body without one of them (a 400 or a 413). |
+| `app_version` | Android: the `versionCode` from Google's verdict, also when the verdict is rejected; `unknown` when Google was not asked or the verdict is `UNEVALUATED`. iOS, web and debug: the `appVersion` the app sent (see [Flutter client](#flutter-client)), only once verified, so a rejected client cannot fill the table with values of its choosing; `unknown` otherwise. |
+| `verdict` | `verified` (Android, iOS, web), `debug`, `rejected:<reason>` with the 400, 401 or 413 `error` of the [HTTP contract](#http-contract), or `unavailable` for a 503 (Google, the database or a secret), so outages show up. |
 
 429s are not counted: the rate limit keeps a flood away from the database, and a write per refusal would bring it back. The log still has `app-check: 429 rate_limited`. Challenges are not counted either.
 
@@ -313,6 +346,7 @@ Then enforce one table or function at a time, starting with what abuse costs you
 - **A rooted device that passes the device verdict you require.** `MEETS_BASIC_INTEGRITY` admits devices with an unlocked bootloader or no certification, so lowering `PLAY_INTEGRITY_DEVICE_VERDICT` to it lets them in. Google recommends Play Integrity as one signal of an anti-abuse strategy, not the only one.
 - **A compromised user account.** App Check says the request comes from your app, not who is using it: the session and your policies on `auth.uid()` still decide what a user can do. Auth's own endpoints (sign-up, sign-in) never call `verified()`, so App Check does not protect them.
 - **A token replayed within its lifetime.** A token is a bearer token, valid for 1 hour and bound to neither the device nor the request. Anyone who copies one off a genuine device, or runs a genuine device to hand tokens to scripts, can use it until it expires, and for up to 60 seconds more through `requireAppCheck()`'s cache. Deleting it ends it at once in RLS. For sensitive calls, use [limited-use tokens](#limited-use-tokens-for-sensitive-calls), which the call uses up.
+- **A real browser, on the web.** A web token says a browser on one of your hostnames passed Cloudflare Turnstile, nothing about your app: anyone can get one from your web app in a browser, by hand or with a script driving a real browser. See [Web](#web-cloudflare-turnstile).
 - **Anyone holding a debug token** mints tokens from any machine, and they pass every policy. See [Debug provider](#debug-provider) for keeping and revoking them.
 - **Redirects.** `dart:io` keeps `x-app-check` when it follows a redirect to another origin (it drops only `Authorization`, `Cookie` and similar headers), and it follows redirects for `GET` and `HEAD`, and a `303` for `POST`. An Edge Function called through this client that redirects to a third-party URL hands that site a token valid for up to an hour. Do not redirect off-site from functions this client calls; return the URL in the body instead.
 - **Rate limiting without `cf-connecting-ip`.** The exchange's rate limit counts per client address, taken from the `cf-connecting-ip` header. No Supabase document says that header reaches Edge Functions; without it, nothing is limited ([details](#rate-limit-and-the-play-integrity-quota)). Even with it, an attacker with many addresses can spend your Play Integrity quota.
@@ -322,19 +356,19 @@ Then enforce one table or function at a time, starting with what abuse costs you
 
 | | Firebase App Check | supabase_app_check |
 | --- | --- | --- |
-| Providers | Play Integrity, App Attest, DeviceCheck, reCAPTCHA Enterprise, custom, debug | Play Integrity (Standard API), App Attest, debug |
+| Providers | Play Integrity, App Attest, DeviceCheck, reCAPTCHA Enterprise, custom, debug | Play Integrity (Standard API), App Attest, Cloudflare Turnstile, debug |
 | Token | A JWT checked by signature; 1 hour by default, configurable from 30 minutes to 7 days | A random string checked in Postgres by its hash; 1 hour; revoked with a `delete` |
 | Limited-use tokens | Yes (replay protection, beta) | Yes: `getLimitedUseToken()`, used up by `app_check.consume()` or `requireAppCheck(req, { consume: true })`, only in calls that can write |
-| Web | reCAPTCHA Enterprise | Not yet ([#18](../../issues/18)) |
+| Web | reCAPTCHA Enterprise | Cloudflare Turnstile: a real browser, not the app ([Web](#web-cloudflare-turnstile)) |
 | Enforced in | A switch per Google service (Firestore, Realtime Database, Cloud Storage, Auth in preview, callable Cloud Functions and more), and the Admin SDK or a JWT library in your own backend | RLS policies (`app_check.verified()`) and `requireAppCheck()` in Edge Functions; Storage and Realtime unknown ([#15](../../issues/15)) |
 
 ## Reference
 
 ### HTTP contract
 
-Both routes of [`supabase/functions/app-check`](supabase/functions/app-check) are `POST` to `https://<project-ref>.supabase.co/functions/v1/app-check/<route>` with JSON bodies and responses. Call them like any Edge Function, with the anon key in `Authorization: Bearer` (see [Exchange Edge Function](#exchange-edge-function) for the new publishable keys).
+Both routes of [`supabase/functions/app-check`](supabase/functions/app-check) are `POST` to `https://<project-ref>.supabase.co/functions/v1/app-check/<route>` with JSON bodies and responses. Call them like any Edge Function, with the anon key in `Authorization: Bearer` (see [Exchange Edge Function](#exchange-edge-function) for the new publishable keys). Every answer allows any origin (`Access-Control-Allow-Origin: *`) and exposes `Date`, and an `OPTIONS` preflight gets 204, for Flutter web.
 
-**`challenge`**, no body: `200 {"challenge": "<43 characters of base64url>"}`. It is valid for 5 minutes and for one exchange. Both platforms bind its UTF-8 bytes, never its base64-decoded value: they are the App Attest attestation `challenge` and assertion `clientData` (the app passes their SHA-256 as `clientDataHash`), and the Play Integrity `requestHash` is their SHA-256 in lowercase hex (64 characters), following Google's advice to send a hash of the request.
+**`challenge`**, no body: `200 {"challenge": "<43 characters of base64url>"}`. It is valid for 5 minutes and for one exchange. Both platforms bind its UTF-8 bytes, never its base64-decoded value: they are the App Attest attestation `challenge` and assertion `clientData` (the app passes their SHA-256 as `clientDataHash`), and the Play Integrity `requestHash` is their SHA-256 in lowercase hex (64 characters), following Google's advice to send a hash of the request. On the web, the challenge string itself is the Turnstile widget's `cData`.
 
 **`exchange`**, one of:
 
@@ -343,25 +377,26 @@ Both routes of [`supabase/functions/app-check`](supabase/functions/app-check) ar
 | Android | `{"platform": "android", "challenge": "...", "integrityToken": "..."}` | `requestHash` = lowercase hex SHA-256 of the challenge bytes. |
 | iOS, new key | `{"platform": "ios", "challenge": "...", "keyId": "...", "attestation": "..."}` | `attestKey` with `clientDataHash` = SHA-256 of the challenge bytes. |
 | iOS, attested key | `{"platform": "ios", "challenge": "...", "keyId": "...", "assertion": "..."}` | `generateAssertion` over the challenge bytes as `clientData`. |
+| [Web](#web-cloudflare-turnstile) | `{"platform": "web", "challenge": "...", "turnstileToken": "..."}` | A Turnstile widget rendered with `cData` = the challenge. |
 | [Debug](#debug-provider) | `{"platform": "debug", "debugToken": "..."}` | Nothing: no challenge, the token is one of `APP_CHECK_DEBUG_TOKENS`. |
 
 Any of them can add `"appVersion": "42"`, the app's build number, for the [metrics](#before-enforcing). It is optional and never refused: anything but 1 to 32 of `0-9A-Za-z._+-` is counted as `unknown`. Android ignores it and counts the `versionCode` from Google's verdict.
 
 Any of them can also add `"limitedUse": true` for a [limited-use token](#limited-use-tokens-for-sensitive-calls): valid 5 minutes, and accepted only by `app_check.consume()`. Anything but `true` gets a normal token.
 
-`keyId`, `attestation` and `assertion` are standard base64 (`+` and `/`, not base64url); `keyId` is the string `generateKey` returns. These are the `PlayIntegrityToken`, `AppAttestAttestation` and `AppAttestAssertion` of the [Flutter providers](#flutter-client), with the bytes base64-encoded.
+`keyId`, `attestation` and `assertion` are standard base64 (`+` and `/`, not base64url); `keyId` is the string `generateKey` returns. These are the `PlayIntegrityToken`, `AppAttestAttestation`, `AppAttestAssertion` and `TurnstileToken` of the [Flutter providers](#flutter-client), with the bytes base64-encoded.
 
 | Status | Body | When |
 | --- | --- | --- |
 | 200 | `{"token": "...", "expiresAt": "2026-12-04T13:00:00.000Z"}` | Verified. Send `token` in the `x-app-check` header until `expiresAt`, an hour later (5 minutes for a limited-use token). |
-| 400 | `{"error": "bad_request"}` | Not JSON, a missing or empty field, an unknown `platform`, invalid base64, an iOS body without exactly one of `attestation` and `assertion`, or a debug body without `debugToken`. The challenge is not used. |
-| 401 | `{"error": "<reason>"}` | Not trusted. On Android and iOS, the challenge is used up. `bad_challenge`: unknown, expired or already used. `unknown_key`: an assertion with a key this backend never stored; attest a new key (`AppAttestProvider.deleteKey()`). `counter_replay`: an assertion counter that is not higher than the stored one. Otherwise the verifier's `reason`: Play Integrity (`bad_token`, `request_hash_mismatch`, `device_not_trusted`, ...) or App Attest (`nonce_mismatch`, `bad_signature`, ...). Debug, which has no challenge: `debug_disabled` (`APP_CHECK_DEBUG_TOKENS` is not set) or `unknown_debug_token`. |
+| 400 | `{"error": "bad_request"}` | Not JSON, a missing or empty field, an unknown `platform`, invalid base64, an iOS body without exactly one of `attestation` and `assertion`, a web body without `turnstileToken`, or a debug body without `debugToken`. The challenge is not used. |
+| 401 | `{"error": "<reason>"}` | Not trusted. On Android, iOS and the web, the challenge is used up. `bad_challenge`: unknown, expired or already used. `unknown_key`: an assertion with a key this backend never stored; attest a new key (`AppAttestProvider.deleteKey()`). `counter_replay`: an assertion counter that is not higher than the stored one. Otherwise the verifier's `reason`: Play Integrity (`bad_token`, `request_hash_mismatch`, `device_not_trusted`, ...) or App Attest (`nonce_mismatch`, `bad_signature`, ...). Turnstile: `bad_token` (siteverify's `invalid-input-response`), `token_expired` (`timeout-or-duplicate`: spent, or over 5 minutes old) or `challenge_mismatch` (a `cData` other than the challenge). Debug, which has no challenge: `debug_disabled` (`APP_CHECK_DEBUG_TOKENS` is not set) or `unknown_debug_token`. |
 | 404, 405 | `{"error": "not_found"}`, `{"error": "method_not_allowed"}` | Another path; a method other than `POST`. |
 | 413 | `{"error": "body_too_large"}` | A body over 32 KiB. The challenge is not used. |
 | 429 | `{"error": "rate_limited"}` | Both routes: too many requests from this address this minute. Retry after the `Retry-After` header's seconds (the rest of the minute); the challenge is not used. |
-| 503 | `{"error": "app_check_unavailable"}` | A missing secret, or Google (credentials, quota, outage) or the database failed or took over 5 seconds. Not the device's fault: retry later with a new challenge, and keep the App Attest key. The same answer as `requireAppCheck()`. |
+| 503 | `{"error": "app_check_unavailable"}` | A missing secret, or Google (credentials, quota, outage), Cloudflare (a wrong secret key, an outage) or the database failed or took over 5 seconds. Not the device's fault: retry later with a new challenge, and keep the App Attest key. The same answer as `requireAppCheck()`. |
 
-Every request is first counted against its address ([rate limit](#rate-limit-and-the-play-integrity-quota)). The challenge is consumed before Google or Apple data is checked, and only once. On iOS, the first exchange with a key stores its public key, counter 0 and the app id in `app_check.app_attest_keys`. Later exchanges verify the assertion with that key and then move the counter forward with a conditional update, so of two concurrent assertions with the same counter only one gets a token. Attesting a key that is already stored also gets a token, and the key keeps its counter.
+Every request is first counted against its address ([rate limit](#rate-limit-and-the-play-integrity-quota)). The challenge is consumed before Google, Apple or Cloudflare data is checked, and only once. On iOS, the first exchange with a key stores its public key, counter 0 and the app id in `app_check.app_attest_keys`. Later exchanges verify the assertion with that key and then move the counter forward with a conditional update, so of two concurrent assertions with the same counter only one gets a token. Attesting a key that is already stored also gets a token, and the key keeps its counter.
 
 ### Secrets
 
@@ -375,8 +410,9 @@ Every request is first counted against its address ([rate limit](#rate-limit-and
 | `PLAY_INTEGRITY_DEVICE_VERDICT` | Android, optional | The weakest device label accepted: `MEETS_BASIC_INTEGRITY`, `MEETS_DEVICE_INTEGRITY` (default) or `MEETS_STRONG_INTEGRITY`. |
 | `APP_ATTEST_APP_ID` | iOS | `TEAMID.bundle.id`. Also the `app_id` of the tokens and keys. |
 | `APP_ATTEST_ENVIRONMENT` | iOS, optional | `production` (default; TestFlight and the App Store) or `development` (Xcode builds without the production entitlement). See [Apple](#apple). |
+| `TURNSTILE_SECRET_KEY` | Web | The Turnstile widget's secret key. See [Web](#web-cloudflare-turnstile). |
 | `APP_CHECK_DEBUG_TOKENS` | Debug, optional | Comma-separated debug tokens, 32 characters or more each. Unset, debug is off. See [Debug provider](#debug-provider). |
-| `APP_CHECK_RATE_LIMIT` | Both, optional | Requests per minute from one client address, both routes together. Default `60`. See [Rate limit](#rate-limit-and-the-play-integrity-quota). |
+| `APP_CHECK_RATE_LIMIT` | All, optional | Requests per minute from one client address, both routes together. Default `60`. See [Rate limit](#rate-limit-and-the-play-integrity-quota). |
 
 A missing or malformed secret is a 503, and the function's log names the secret.
 
@@ -403,7 +439,7 @@ An IPv6 device can use any address of its /64, so the limit counts the /64. The 
 | Object | What it is |
 | --- | --- |
 | `app_check` schema | Holds everything below. |
-| `app_check.tokens` | Issued tokens: the sha256 of each token, `app_id`, `platform` (`android`, `ios` or `debug`), `created_at`, `expires_at`, `limited_use`. No access for `anon`, `authenticated` or `service_role`. |
+| `app_check.tokens` | Issued tokens: the sha256 of each token, `app_id`, `platform` (`android`, `ios`, `web` or `debug`), `created_at`, `expires_at`, `limited_use`. No access for `anon`, `authenticated` or `service_role`. |
 | `app_check.issue_token(app_id, platform, ttl default '1 hour', limited_use default false)` | Stores a new token and returns it, the only time it is visible. With `limited_use`, a token only `consume()` accepts. `service_role` only, for the Edge Function. |
 | `app_check.verified()` | `stable`, returns true when the request's `x-app-check` header holds a token that was issued, has not expired and is not limited-use. `anon` and `authenticated` can call it. |
 | `app_check.consume()` | `volatile`, returns true once when the request's `x-app-check` header holds an unexpired limited-use token, and deletes it in the same statement; false otherwise, leaving a normal token as it is. Fails with 25006 in a read-only transaction (GET requests). `anon`, `authenticated` and `service_role` can call it. |
@@ -428,16 +464,16 @@ The Edge Function calls the `public` wrappers with the service role key over Pos
 
 ### Flutter client
 
-`SupabaseAppCheck.initialize(url:, publishableKey:, cloudProjectNumber:, provider:, appVersion:, httpClient:)` returns the `http.Client` to pass to `Supabase.initialize`.
+`SupabaseAppCheck.initialize(url:, publishableKey:, cloudProjectNumber:, turnstileSiteKey:, provider:, appVersion:, httpClient:)` returns the `http.Client` to pass to `Supabase.initialize`.
 
 - **Where the header goes:** only to the origin (scheme, host and port) of the `url` you pass, and, for a `<ref>.supabase.co` url, to `<ref>.storage.supabase.co`, where `StorageClientOptions(useNewHostname: true)` sends Storage requests. A third-party API called through the same client never gets the token. Realtime's websocket does not carry it ([#15](../../issues/15)).
-- **Provider:** `PlayIntegrityProvider` on Android (it needs `cloudProjectNumber`), `AppAttestProvider` on iOS. Web and desktop send no header. `provider:` replaces that choice.
+- **Provider:** `PlayIntegrityProvider` on Android (it needs `cloudProjectNumber`), `AppAttestProvider` on iOS, `TurnstileProvider` on the web when `turnstileSiteKey` is given. Desktop, and the web without it, send no header. `provider:` replaces that choice.
 - **Token:** on the first request it gets a challenge from the [`app-check` Edge Function](#http-contract), attests it and exchanges the attestation for a token. The token stays in memory and is refreshed in the background 5 minutes before it expires; concurrent requests share one refresh. The lifetime is measured against the response's `Date` header, so a device clock that is off does not matter. The two exchange calls go straight to the underlying client, not through the header wrapper. The key goes in `apikey`, and in `Authorization: Bearer` only when it is a legacy JWT key, as `supabase_flutter` does for Edge Functions.
 - **Failures never block the app:** if attestation or the exchange fails, or takes longer than 15 seconds, the request goes out without the header and the backend decides. Refreshes then back off (30 seconds, doubling up to 32 minutes), so a device that cannot attest does not spend the Play Integrity quota. `401 unknown_key` deletes the App Attest key and attests a new one, once; every other failure, including `503 app_check_unavailable`, keeps the key.
 - **Rejected token:** a `401 {"error":"app_check_required"}` (what `requireAppCheck` answers) drops the token, gets a new one and sends the request again, once. If the new token is rejected too, refreshes back off as after a failure, so each request does not cost an exchange. Only requests with a buffered body are sent again; a multipart or streamed upload gets the 401. A `503 app_check_unavailable` keeps the token and is not sent again.
 - `getToken()` returns the current token, or `null`, for your own calls to the same project.
 - `getLimitedUseToken()` attests and exchanges for a new [limited-use token](#limited-use-tokens-for-sensitive-calls) on every call and returns it, or `null`. It is never kept or sent by the client, and its failures do not hold back the normal token's refreshes. A request that already has an `x-app-check` header goes out as it is and is not sent again on a 401. Exchanges, normal and limited-use, run one at a time, as `AppAttestProvider` needs.
-- **App version:** pass `appVersion:` your build number (`PackageInfo.buildNumber` if the app already uses package_info_plus) to label the [exchange metrics](#before-enforcing) on iOS and debug; without it they count as `unknown`. The package does not read it itself, which would take package_info_plus or more platform code. Android's comes from Google's verdict.
+- **App version:** pass `appVersion:` your build number (`PackageInfo.buildNumber` if the app already uses package_info_plus) to label the [exchange metrics](#before-enforcing) on iOS, web and debug; without it they count as `unknown`. The package does not read it itself, which would take package_info_plus or more platform code. Android's comes from Google's verdict.
 
 An `AppCheckProvider` turns a challenge from the exchange endpoint into a platform attestation. `SupabaseAppCheck` calls it for you; use a provider directly only if you call the exchange endpoint yourself.
 
@@ -453,9 +489,10 @@ final attestation = await provider.attest(utf8.encode(challenge));
 | --- | --- | --- |
 | `PlayIntegrityProvider(cloudProjectNumber:)` | Android, Play Integrity Standard API. `prepare()` warms the token provider up; call it at app start. `attest()` prepares it if needed, and again when Google reports it expired. The `requestHash` is the lowercase hex SHA-256 of the challenge, the value to pass to `verifyVerdict`. | `PlayIntegrityToken(token)` |
 | `AppAttestProvider()` | iOS 15+, App Attest. The first call generates a key and attests it with `clientDataHash` = SHA-256(challenge), then keeps the key id in the keychain (this device only). Later calls sign the challenge with that key; the challenge is the assertion's `clientData`. If the device lost the key (reinstall, restore), it attests a new one. Call `deleteKey()` when the backend rejects an assertion. | `AppAttestAttestation(keyId, attestationObject)` the first time, `AppAttestAssertion(keyId, assertion)` after that. `keyId` is Apple's base64 string. |
+| `TurnstileProvider(siteKey:)` | Web, Cloudflare Turnstile: a widget rendered with the challenge as its `cData`, shown only if Cloudflare wants a click; see [Web](#web-cloudflare-turnstile). Throws `UnsupportedError` off the web. | `TurnstileToken(token)` |
 | `DebugProvider(token)` | Any platform, debug and profile builds; see [Debug provider](#debug-provider). | `DebugToken(token)` |
 
-Failures are `PlatformException`s. Emulators and simulators cannot attest; the [debug provider](#debug-provider) covers them.
+Failures are `PlatformException`s on Android and iOS; on the web, an `Exception` with Turnstile's error code, or a `TimeoutException`. Emulators and simulators cannot attest; the [debug provider](#debug-provider) covers them.
 
 ### Verifiers
 
@@ -470,10 +507,12 @@ Byte inputs are raw `Uint8Array`s: decode base64 first. A failed check throws `A
 
 [`supabase/functions/_shared/play_integrity.ts`](supabase/functions/_shared/play_integrity.ts) has `decodeIntegrityToken()`, which calls Google with the service account (5 seconds per call), and `verifyVerdict()`, which checks the package name, request hash, a token under 5 minutes old, `PLAY_RECOGNIZED`, the signing certificate and the device label, and throws `PlayIntegrityError` with a `reason`.
 
+[`supabase/functions/_shared/turnstile.ts`](supabase/functions/_shared/turnstile.ts) has `verifyTurnstile({ token, secret, challenge })`, which asks Cloudflare's siteverify (5 seconds), checks that the token passed and that its `cData` is the challenge, returns the hostname the widget ran on, and throws `TurnstileError` with a `reason`; a wrong secret or a Cloudflare failure is a plain `Error`.
+
 ### Tests
 
 - `tool/test_sql.sh` runs [`supabase/test/app_check_test.sql`](supabase/test/app_check_test.sql) on a throwaway `postgres:17-alpine` container (needs Docker).
-- `tool/test_deno.sh` runs `deno test` on the `supabase/functions` folder in a throwaway `denoland/deno:2.1.4` container, the Deno version the Supabase Edge Runtime is based on (needs Docker and network access for the pinned `npm:`/`jsr:` imports). The handler runs against a fake PostgREST and Google, with real App Attest attestations.
+- `tool/test_deno.sh` runs `deno test` on the `supabase/functions` folder in a throwaway `denoland/deno:2.1.4` container, the Deno version the Supabase Edge Runtime is based on (needs Docker and network access for the pinned `npm:`/`jsr:` imports). The handler runs against a fake PostgREST, Google and Cloudflare, with real App Attest attestations.
 - `flutter test` runs the Dart side against a fake platform channel.
 
 CI runs all three on every pull request and push to `main`.
