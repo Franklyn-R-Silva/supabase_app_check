@@ -240,19 +240,26 @@ class SupabaseAppCheck extends http.BaseClient {
   /// [cloudProjectNumber], and [AppAttestProvider] on iOS. Other platforms
   /// get no token. [provider] replaces that choice. [httpClient] sends both
   /// the app's requests and the exchange calls.
+  ///
+  /// [appVersion] labels the backend's exchange metrics on iOS and debug
+  /// (Android's comes from Google's verdict): the build number, as in
+  /// package_info_plus's `buildNumber`, up to 32 of `0-9A-Za-z._+-`.
   SupabaseAppCheck.initialize({
     required String url,
     required String publishableKey,
     int? cloudProjectNumber,
     AppCheckProvider? provider,
+    String? appVersion,
     http.Client? httpClient,
   }) : _url = Uri.parse(url),
        _key = publishableKey,
        _provider = provider ?? _platformProvider(cloudProjectNumber),
+       _appVersion = appVersion,
        _inner = httpClient ?? http.Client();
 
   final Uri _url;
   final String _key;
+  final String? _appVersion;
 
   // StorageClientOptions(useNewHostname: true) sends Storage requests to
   // <ref>.storage.supabase.co (storage_client's _transformStorageUrl). Only
@@ -398,6 +405,7 @@ class SupabaseAppCheck extends http.BaseClient {
     try {
       response = await _post('exchange', {
         'challenge': ?challenge,
+        'appVersion': ?_appVersion,
         ...switch (attestation) {
           PlayIntegrityToken(:final token) => {
             'platform': 'android',

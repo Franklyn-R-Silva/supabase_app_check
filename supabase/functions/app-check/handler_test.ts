@@ -3,7 +3,7 @@
 // The handler runs for real, with the real verifiers; PostgREST and Google
 // are a fake fetch. The fake database behaves like supabase/app_check.sql
 // (single-use challenges, a counter that only moves forward, requests counted
-// per address, all in one minute), whose own tests
+// per address, all in one minute, exchanges counted), whose own tests
 // are in supabase/test/app_check_test.sql. iOS attestations are Apple's real
 // ones from the fixtures; assertions are signed here with a fresh P-256 key.
 import { assert, assertEquals, assertMatch } from "jsr:@std/assert@1.0.19";
@@ -69,6 +69,7 @@ const verdict = (challenge: string) => ({
     appRecognitionVerdict: "PLAY_RECOGNIZED",
     packageName: PACKAGE,
     certificateSha256Digest: [DIGEST],
+    versionCode: "42" as string | undefined,
   },
   deviceIntegrity: { deviceRecognitionVerdict: ["MEETS_DEVICE_INTEGRITY"] },
 });
@@ -83,16 +84,23 @@ function backend(env = ENV, now = NOW) {
     tokens: [] as Record<string, unknown>[],
     /** Requests per p_ip_hash, all in one minute. */
     counts: new Map<string, number>(),
-    /** rpc names called, in order. */
+    /** rpc names called, in order, except app_check_count_exchange. */
     calls: [] as string[],
+    /** Exchanges counted, as "platform appVersion verdict". */
+    metrics: [] as string[],
     /** rpc names that fail with HTTP 500. */
     down: new Set<string>(),
     /** rpc names answered with this body instead. */
     fixed: new Map<string, unknown>(),
+    /** rpc names that never answer. */
+    hung: new Set<string>(),
   };
   const google = { calls: 0, status: 200, payload: undefined as unknown };
 
-  const respond = (url: string, init?: RequestInit): Response => {
+  const respond = (
+    url: string,
+    init?: RequestInit,
+  ): Response | Promise<Response> => {
     if (url === "https://oauth2.googleapis.com/token") {
       return Response.json({ access_token: "access", expires_in: 3600 });
     }
@@ -112,9 +120,17 @@ function backend(env = ENV, now = NOW) {
     assert(init?.signal, "a hung database must time out");
     const fn = url.slice(prefix.length);
     const args = JSON.parse(String(init?.body));
-    db.calls.push(fn);
+    // Not in calls: every exchange ends with one.
+    if (fn !== "app_check_count_exchange") db.calls.push(fn);
+    if (db.hung.has(fn)) return new Promise(() => {});
     if (db.down.has(fn)) return new Response("down", { status: 500 });
     if (db.fixed.has(fn)) return Response.json(db.fixed.get(fn));
+    if (fn === "app_check_count_exchange") {
+      db.metrics.push(
+        `${args.p_platform} ${args.p_app_version} ${args.p_verdict}`,
+      );
+      return Response.json(db.metrics.length);
+    }
 
     const key = db.keys.get(args.p_key_id);
     switch (fn) {
@@ -156,6 +172,8 @@ function backend(env = ENV, now = NOW) {
   };
   const fetch: typeof globalThis.fetch = (input, init) =>
     Promise.resolve(respond(String(input), init));
+  /** What the handler handed to waitUntil: the metrics writes. */
+  const pending: Promise<unknown>[] = [];
 
   /** The handler's response; `ip` is what Cloudflare would put in cf-connecting-ip. */
   const send = (route: string, body?: unknown, method = "POST", ip?: string) =>
@@ -169,18 +187,26 @@ function backend(env = ENV, now = NOW) {
           ? body
           : JSON.stringify(body),
       }),
-      { env: (name) => env[name], fetch, now },
+      {
+        env: (name) => env[name],
+        fetch,
+        now,
+        waitUntil: (promise) => pending.push(promise),
+      },
     );
+  /** The response, once the metrics write after it is done too. */
   const call = async (...args: Parameters<typeof send>) => {
     const response = await send(...args);
-    return { status: response.status, body: await response.json() };
+    const result = { status: response.status, body: await response.json() };
+    await Promise.all(pending);
+    return result;
   };
   /** A challenge the fake database knows, without calling the handler. */
   const challenge = (value: string = crypto.randomUUID()) => {
     db.challenges.add(value);
     return value;
   };
-  return { db, google, send, call, challenge };
+  return { db, google, pending, send, call, challenge };
 }
 
 const TOKEN = (n: number) => ({
@@ -892,4 +918,146 @@ Deno.test("a body over 32 KiB is 413, read no further, and leaves the challenge 
     status: 200,
     body: TOKEN(1),
   });
+});
+
+// --- metrics --------------------------------------------------------------------
+
+Deno.test("metrics: each exchange is counted once, with platform, app version and verdict", async () => {
+  const { db, google, challenge, call } = backend(debugEnv(DEBUG_TOKEN));
+  // An appVersion the app sends is ignored on Android: Google signs its own.
+  const android = (c: string) =>
+    call("exchange", {
+      platform: "android",
+      challenge: c,
+      integrityToken: "t",
+      appVersion: "999",
+    });
+
+  let c = challenge();
+  google.payload = verdict(c);
+  assertEquals((await android(c)).status, 200);
+  c = challenge();
+  const virtual = verdict(c);
+  virtual.deviceIntegrity.deviceRecognitionVerdict = [
+    "MEETS_VIRTUAL_INTEGRITY",
+  ];
+  google.payload = virtual;
+  assertEquals((await android(c)).status, 401);
+  c = challenge();
+  const unevaluated = verdict(c);
+  unevaluated.appIntegrity.appRecognitionVerdict = "UNEVALUATED";
+  unevaluated.appIntegrity.versionCode = undefined;
+  google.payload = unevaluated;
+  assertEquals((await android(c)).status, 401);
+  assertEquals((await android("never issued")).status, 401);
+  google.status = 503;
+  assertEquals((await android(challenge())).status, 503);
+
+  // iOS and debug: the app's appVersion, once the request is verified.
+  const v = { appVersion: "1.2.3+42" };
+  assertEquals(
+    (await call("exchange", { ...attestation(challenge(DEV_CHALLENGE)), ...v }))
+      .status,
+    200,
+  );
+  assertEquals(
+    (await call("exchange", { ...attestation(challenge()), ...v })).status,
+    401,
+  );
+  assertEquals(
+    (await call("exchange", { ...debug(DEBUG_TOKEN), ...v })).status,
+    200,
+  );
+  assertEquals(
+    (await call("exchange", { ...debug(OTHER_DEBUG_TOKEN), ...v })).status,
+    401,
+  );
+
+  // No platform to count it under.
+  assertEquals((await call("exchange", { platform: "web", ...v })).status, 400);
+  assertEquals((await call("exchange", "x".repeat(32 * 1024 + 1))).status, 413);
+
+  assertEquals(db.metrics, [
+    "android 42 verified",
+    "android 42 rejected:device_not_trusted",
+    "android unknown rejected:app_not_recognized",
+    "android unknown rejected:bad_challenge",
+    "android unknown unavailable",
+    "ios 1.2.3+42 verified",
+    "ios unknown rejected:nonce_mismatch",
+    "debug 1.2.3+42 debug",
+    "debug unknown rejected:unknown_debug_token",
+    "unknown unknown rejected:bad_request",
+    "unknown unknown rejected:body_too_large",
+  ]);
+});
+
+Deno.test("metrics: challenges, rate-limited and non-POST requests are not counted", async () => {
+  const { db, call } = backend({
+    ...debugEnv(DEBUG_TOKEN),
+    APP_CHECK_RATE_LIMIT: "2",
+  });
+  assertEquals((await call("challenge", undefined, "POST", IP)).status, 200);
+  const exchange = () => call("exchange", debug(DEBUG_TOKEN), "POST", IP);
+  assertEquals((await exchange()).status, 200);
+  assertEquals((await exchange()).status, 429);
+  assertEquals((await call("exchange", undefined, "GET")).status, 405);
+  assertEquals(db.metrics, ["debug unknown debug"]);
+});
+
+Deno.test("metrics: a failed or hung write changes no response", async () => {
+  let fake = backend(debugEnv(DEBUG_TOKEN));
+  fake.db.down.add("app_check_count_exchange");
+  logs.length = 0;
+  assertEquals(await fake.call("exchange", debug(DEBUG_TOKEN)), {
+    status: 200,
+    body: TOKEN(1),
+  });
+  assertEquals(await fake.call("exchange", debug(OTHER_DEBUG_TOKEN)), {
+    status: 401,
+    body: { error: "unknown_debug_token" },
+  });
+  assertEquals(
+    logs.filter((line) => line.startsWith("app-check: metrics:")).length,
+    2,
+  );
+
+  // The response does not wait for it: it goes to waitUntil, not await.
+  fake = backend(debugEnv(DEBUG_TOKEN));
+  fake.db.hung.add("app_check_count_exchange");
+  const response = await fake.send("exchange", debug(DEBUG_TOKEN));
+  assertEquals([response.status, await response.json()], [200, TOKEN(1)]);
+  assertEquals(fake.pending.length, 1);
+});
+
+Deno.test("metrics: the app's version is stored only as up to 32 version characters", async () => {
+  const { db, call } = backend(debugEnv(DEBUG_TOKEN));
+  const long = "1".repeat(32);
+  for (
+    const appVersion of [
+      "1.2.3+42",
+      "2.0.0-beta_1",
+      long,
+      `${long}1`,
+      "1.0'; drop table x; --",
+      "1.0\n",
+      "1.0 ",
+      "",
+      42,
+      ["1.0"],
+      null,
+    ]
+  ) {
+    assertEquals(
+      (await call("exchange", { ...debug(DEBUG_TOKEN), appVersion })).status,
+      200,
+      JSON.stringify(appVersion),
+    );
+  }
+  assertEquals(db.metrics, [
+    "debug 1.2.3+42 debug",
+    "debug 2.0.0-beta_1 debug",
+    `debug ${long} debug`,
+    ...Array(8).fill("debug unknown debug"),
+  ]);
 });
