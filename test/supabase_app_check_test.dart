@@ -310,6 +310,22 @@ void main() {
       expect(headers(backend.appRequests), ['token-1']);
     });
 
+    clockTest('sends the appVersion it is given, for the metrics', () async {
+      final backend = FakeBackend();
+
+      await appCheck(
+        backend,
+        DebugProvider('debug-token'),
+        appVersion: '42',
+      ).get(todos);
+
+      expect(jsonDecode(backend.exchanges.single.body), {
+        'appVersion': '42',
+        'platform': 'debug',
+        'debugToken': 'debug-token',
+      });
+    });
+
     test('refuses to run in a release build', () {
       DebugProvider.debugTreatAsRelease = true;
 
@@ -829,10 +845,12 @@ SupabaseAppCheck appCheck(
   FakeBackend backend,
   AppCheckProvider provider, {
   String key = anonKey,
+  String? appVersion,
 }) => SupabaseAppCheck.initialize(
   url: projectUrl,
   publishableKey: key,
   provider: provider,
+  appVersion: appVersion,
   httpClient: backend.client,
 );
 

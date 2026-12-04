@@ -97,6 +97,10 @@ begin
          'rls on the app_attest_keys table';
   assert (select relrowsecurity from pg_class where oid = 'app_check.request_counts'::regclass),
          'rls on the request_counts table';
+  assert (select relrowsecurity from pg_class where oid = 'app_check.exchange_counts'::regclass),
+         'rls on the exchange_counts table';
+  assert (select reloptions from pg_class where oid = 'app_check.exchange_metrics'::regclass)
+         = array['security_invoker=true'], 'the view runs with the reader''s privileges';
   assert (select provolatile from pg_proc where oid = 'app_check.verified()'::regprocedure) = 's',
          'verified() is stable';
 end
@@ -117,13 +121,15 @@ begin
                             'app_check.app_attest_key(bytea)',
                             'app_check.update_app_attest_counter(bytea, bigint)',
                             'app_check.count_request(bytea)',
+                            'app_check.count_exchange(text, text, text)',
                             'public.app_check_issue_token(text, text, interval)',
                             'public.app_check_issue_challenge()',
                             'public.app_check_consume_challenge(text)',
                             'public.app_check_store_app_attest_key(bytea, text, bytea)',
                             'public.app_check_app_attest_key(bytea)',
                             'public.app_check_update_app_attest_counter(bytea, bigint)',
-                            'public.app_check_count_request(bytea)'] loop
+                            'public.app_check_count_request(bytea)',
+                            'public.app_check_count_exchange(text, text, text)'] loop
     assert has_function_privilege('service_role', fn, 'execute'), 'service_role runs ' || fn;
     foreach who in array array['public', 'anon', 'authenticated'] loop
       assert not has_function_privilege(who, fn, 'execute'), who || ' cannot run ' || fn;
@@ -132,7 +138,8 @@ begin
   foreach who in array array['anon', 'authenticated'] loop
     assert has_function_privilege(who, 'app_check.verified()', 'execute'), who || ' runs verified()';
     foreach tbl in array array['app_check.tokens', 'app_check.challenges', 'app_check.app_attest_keys',
-                               'app_check.request_counts'] loop
+                               'app_check.request_counts', 'app_check.exchange_counts',
+                               'app_check.exchange_metrics'] loop
       foreach priv in array array['select', 'insert', 'update', 'delete', 'truncate'] loop
         assert not has_table_privilege(who, tbl, priv), who || ' ' || priv || ' on ' || tbl;
       end loop;
@@ -148,6 +155,10 @@ begin
          'service_role goes through the key functions, not the table';
   assert not has_table_privilege('service_role', 'app_check.request_counts', 'select'),
          'service_role goes through count_request(), not the table';
+  assert not has_table_privilege('service_role', 'app_check.exchange_counts', 'select'),
+         'service_role goes through count_exchange(), not the table';
+  assert not has_table_privilege('service_role', 'app_check.exchange_metrics', 'select'),
+         'the metrics are read in Studio, not through an API role';
 end
 $$;
 
@@ -175,6 +186,10 @@ begin
     perform test.expect_error('select * from app_check.request_counts', '42501');
     perform test.expect_error($q$select app_check.count_request('\x01')$q$, '42501');
     perform test.expect_error($q$select public.app_check_count_request('\x01')$q$, '42501');
+    perform test.expect_error('select * from app_check.exchange_counts', '42501');
+    perform test.expect_error('select * from app_check.exchange_metrics', '42501');
+    perform test.expect_error($q$select app_check.count_exchange('ios', '1.0', 'verified')$q$, '42501');
+    perform test.expect_error($q$select public.app_check_count_exchange('ios', '1.0', 'verified')$q$, '42501');
   end loop;
   perform test.act_as('postgres');
 end
@@ -188,6 +203,17 @@ begin
   perform test.expect_error($q$select public.app_check_issue_token('com.example.app', 'android')$q$, '42501');
   perform test.act_as('postgres');
   revoke execute on function public.app_check_issue_token(text, text, interval) from anon;
+end
+$$;
+
+\echo '== the metrics view runs as the reader: granting it to anon by mistake gives nothing'
+do $$
+begin
+  grant select on app_check.exchange_metrics to anon;
+  perform test.act_as('anon');
+  perform test.expect_error('select * from app_check.exchange_metrics', '42501');
+  perform test.act_as('postgres');
+  revoke select on app_check.exchange_metrics from anon;
 end
 $$;
 
@@ -494,12 +520,83 @@ begin
 end
 $$;
 
-\echo '== the cleanup job deletes expired tokens, challenges and past minutes'' counts only'
+\echo '== exchange counts: one per hour, platform, app version and verdict; the view adds shares'
+do $$
+begin
+  perform test.act_as('service_role');
+  assert public.app_check_count_exchange('android', '42', 'verified') = 1, 'the first verified exchange';
+  assert public.app_check_count_exchange('android', '42', 'verified') = 2, 'the second';
+  assert public.app_check_count_exchange('android', '42', 'verified') = 3, 'the third';
+  assert public.app_check_count_exchange('android', '41', 'rejected:device_not_trusted') = 1,
+         'another version and verdict count on their own';
+  assert public.app_check_count_exchange('ios', 'unknown', 'unavailable') = 1, 'another platform too';
+  perform test.act_as('postgres');
+
+  assert (select array_agg(row(app_version, verdict, exchanges, percent)::text order by verdict)
+            from app_check.exchange_metrics where platform = 'android')
+         = array[row('41', 'rejected:device_not_trusted', 1, 25.0)::text,
+                 row('42', 'verified', 3, 75.0)::text],
+         'android this hour: 3 verified and 1 rejected, 75% and 25%';
+  assert (select percent from app_check.exchange_metrics where platform = 'ios') = 100.0,
+         'shares are per platform';
+  assert (select bool_and(hour = date_trunc('hour', now())) from app_check.exchange_counts),
+         'counted in the current hour';
+
+  -- The hour is over: the next exchange starts a new count.
+  update app_check.exchange_counts set hour = hour - interval '1 hour' where platform = 'android';
+  perform test.act_as('service_role');
+  assert public.app_check_count_exchange('android', '42', 'verified') = 1, 'the first of the next hour';
+  perform test.act_as('postgres');
+  assert (select count(*) from app_check.exchange_counts where platform = 'android' and verdict = 'verified') = 2,
+         'one row per hour';
+end
+$$;
+
+\echo '== two concurrent first exchanges with the same labels: 1 and 2, none lost'
+do $$
+declare
+  v_conn  text := format('host=127.0.0.1 dbname=%s user=%s', current_database(), current_user);
+  v_count text := $q$select public.app_check_count_exchange('debug', 'concurrent', 'debug')$q$;
+  v_pid   int;
+begin
+  -- Both exchanges must fall in the same hour.
+  if extract(minute from clock_timestamp()) = 59 and extract(second from clock_timestamp()) > 55 then
+    perform pg_sleep(60 - extract(second from clock_timestamp()));
+  end if;
+  perform dblink_connect('first', v_conn);
+  perform dblink_connect('second', v_conn);
+  perform dblink_exec('first', 'set role service_role');
+  perform dblink_exec('second', 'set role service_role');
+
+  -- The first inserts this hour's row and holds its transaction open.
+  perform dblink_exec('first', 'begin');
+  assert (select n from dblink('first', v_count) as t(n int)) = 1, 'the first exchange';
+
+  -- The second conflicts with that row and waits for the first to commit.
+  select pid into v_pid from dblink('second', 'select pg_backend_pid()') as t(pid int);
+  perform dblink_send_query('second', v_count);
+  for i in 1..500 loop
+    exit when cardinality(pg_blocking_pids(v_pid)) > 0;
+    perform pg_sleep(0.01);
+  end loop;
+  assert cardinality(pg_blocking_pids(v_pid)) > 0, 'the second exchange waits for the first';
+
+  perform dblink_exec('first', 'commit');
+  assert (select n from dblink_get_result('second') as t(n int)) = 2, 'the second exchange';
+  perform dblink_disconnect('first');
+  perform dblink_disconnect('second');
+end
+$$;
+
+\echo '== the cleanup job deletes expired tokens, challenges, past minutes'' counts and exchange counts over 90 days old only'
 do $$
 declare
   v_valid     text := app_check.issue_token('com.example.app', 'android');
   v_challenge text := app_check.issue_challenge();
 begin
+  perform app_check.count_exchange('android', '89 days', 'verified');
+  perform app_check.count_exchange('android', '91 days', 'verified');
+  update app_check.exchange_counts set hour = hour - (app_version::interval) where app_version like '% days';
   perform app_check.count_request(sha256('this minute'));
   perform app_check.count_request(sha256('an hour ago'));
   update app_check.request_counts set minute = minute - interval '1 hour'
@@ -519,6 +616,10 @@ begin
          'no count of a past minute is left';
   assert exists (select 1 from app_check.request_counts where ip_hash = sha256('this minute')),
          'this minute''s count is kept';
+  assert not exists (select 1 from app_check.exchange_counts where hour < now() - interval '90 days'),
+         'no exchange count over 90 days old is left';
+  assert exists (select 1 from app_check.exchange_counts where app_version = '89 days'),
+         'an 89-day-old exchange count is kept';
 end
 $$;
 

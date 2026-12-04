@@ -22,16 +22,20 @@
 --         and rpc('app_check_update_app_attest_counter') for App Attest keys;
 --       rpc('app_check_issue_token', { p_app_id: 'com.example.app',
 --         p_platform: 'android' }) after verifying it: the token, once; the
---         app sends it in the x-app-check header.
+--         app sends it in the x-app-check header;
+--       rpc('app_check_count_exchange', { p_platform, p_app_version,
+--         p_verdict }) after each exchange, for the metrics.
+--   - Before enforcing: select * from app_check.exchange_metrics (Studio).
 --   - RLS policies require it, wrapped in a select so Postgres runs it once
 --     per query instead of once per row:
 --       create policy ... using ((select app_check.verified()) and ...);
 --   - Revoke: delete from app_check.tokens where app_id = '...';
 --     the debug provider's: delete from app_check.tokens where platform = 'debug';
---   - With pg_cron, expired tokens and challenges and past minutes' request
---     counts are deleted every hour. Without it, verified() and
---     consume_challenge() still refuse expired rows and old counts are never
---     read again, but nothing deletes them: run the deletes in the
+--   - With pg_cron, expired tokens and challenges, past minutes' request
+--     counts and exchange counts over 90 days old are deleted every hour.
+--     Without it, verified() and consume_challenge() still refuse expired
+--     rows and old request counts are never read again, but nothing deletes
+--     them: run the deletes in the
 --     'app-check-delete-expired' job below on your own schedule.
 
 create schema if not exists app_check;
@@ -254,6 +258,47 @@ as $$
   returning c.requests
 $$;
 
+-- Exchanges per hour, platform, app version and verdict ('verified', 'debug',
+-- 'rejected:<reason>' or 'unavailable'), to see who would be locked out
+-- before enforcing. Read it through app_check.exchange_metrics. No policies
+-- and no grants, as for tokens.
+create table if not exists app_check.exchange_counts (
+  hour        timestamptz not null,
+  platform    text not null,
+  app_version text not null,
+  verdict     text not null,
+  exchanges   integer not null default 1,
+  primary key (hour, platform, app_version, verdict)
+);
+
+alter table app_check.exchange_counts enable row level security;
+revoke all on table app_check.exchange_counts from public, anon, authenticated, service_role;
+
+-- Counts one exchange in the current hour and returns that hour's count for
+-- its labels. One statement, as for count_request: no count is lost.
+create or replace function app_check.count_exchange(p_platform text, p_app_version text, p_verdict text)
+returns integer
+language sql
+volatile
+security definer
+set search_path = ''
+as $$
+  insert into app_check.exchange_counts as c (hour, platform, app_version, verdict)
+  values (date_trunc('hour', now()), p_platform, p_app_version, p_verdict)
+  on conflict (hour, platform, app_version, verdict) do update set exchanges = c.exchanges + 1
+  returning c.exchanges
+$$;
+
+-- What to read in Studio: each count, with its share of that hour's exchanges
+-- on its platform. security_invoker: a reader needs the table's privileges
+-- too, which no API role has, even if the view is granted to one by mistake.
+create or replace view app_check.exchange_metrics with (security_invoker = true) as
+select hour, platform, app_version, verdict, exchanges,
+       round(100.0 * exchanges / sum(exchanges) over (partition by hour, platform), 1) as percent
+  from app_check.exchange_counts;
+
+revoke all on table app_check.exchange_metrics from public, anon, authenticated, service_role;
+
 revoke all on function app_check.issue_token(text, text, interval) from public, anon, authenticated;
 revoke all on function app_check.verified() from public, anon, authenticated;
 revoke all on function app_check.issue_challenge() from public, anon, authenticated;
@@ -262,6 +307,7 @@ revoke all on function app_check.store_app_attest_key(bytea, text, bytea) from p
 revoke all on function app_check.app_attest_key(bytea) from public, anon, authenticated;
 revoke all on function app_check.update_app_attest_counter(bytea, bigint) from public, anon, authenticated;
 revoke all on function app_check.count_request(bytea) from public, anon, authenticated;
+revoke all on function app_check.count_exchange(text, text, text) from public, anon, authenticated;
 grant execute on function app_check.issue_token(text, text, interval) to service_role;
 grant execute on function app_check.verified() to anon, authenticated, service_role;
 grant execute on function app_check.issue_challenge() to service_role;
@@ -270,6 +316,7 @@ grant execute on function app_check.store_app_attest_key(bytea, text, bytea) to 
 grant execute on function app_check.app_attest_key(bytea) to service_role;
 grant execute on function app_check.update_app_attest_counter(bytea, bigint) to service_role;
 grant execute on function app_check.count_request(bytea) to service_role;
+grant execute on function app_check.count_exchange(text, text, text) to service_role;
 
 -- What the Edge Function calls with supabase-js rpc(). The Data API exposes
 -- public, not app_check, so these thin wrappers save a setup step. They run
@@ -346,6 +393,15 @@ as $$
   select app_check.count_request(p_ip_hash)
 $$;
 
+create or replace function public.app_check_count_exchange(p_platform text, p_app_version text, p_verdict text)
+returns integer
+language sql
+volatile
+set search_path = ''
+as $$
+  select app_check.count_exchange(p_platform, p_app_version, p_verdict)
+$$;
+
 -- service_role only. Supabase's default privileges grant execute on every new
 -- public function to anon and authenticated; these revokes take that back.
 revoke all on function public.app_check_issue_token(text, text, interval) from public, anon, authenticated;
@@ -355,6 +411,7 @@ revoke all on function public.app_check_store_app_attest_key(bytea, text, bytea)
 revoke all on function public.app_check_app_attest_key(bytea) from public, anon, authenticated;
 revoke all on function public.app_check_update_app_attest_counter(bytea, bigint) from public, anon, authenticated;
 revoke all on function public.app_check_count_request(bytea) from public, anon, authenticated;
+revoke all on function public.app_check_count_exchange(text, text, text) from public, anon, authenticated;
 grant execute on function public.app_check_issue_token(text, text, interval) to service_role;
 grant execute on function public.app_check_issue_challenge() to service_role;
 grant execute on function public.app_check_consume_challenge(text) to service_role;
@@ -362,16 +419,19 @@ grant execute on function public.app_check_store_app_attest_key(bytea, text, byt
 grant execute on function public.app_check_app_attest_key(bytea) to service_role;
 grant execute on function public.app_check_update_app_attest_counter(bytea, bigint) to service_role;
 grant execute on function public.app_check_count_request(bytea) to service_role;
+grant execute on function public.app_check_count_exchange(text, text, text) to service_role;
 
 -- Scheduled only where pg_cron is installed, so the file loads without it.
--- Same name, same job: running the file again updates it.
+-- Same name, same job: running the file again updates it. Exchange counts are
+-- kept 90 days: a few releases' adoption, to compare before and after each.
 do $$
 begin
   if to_regprocedure('cron.schedule(text, text, text)') is not null then
     perform cron.schedule('app-check-delete-expired', '0 * * * *',
                           'delete from app_check.tokens where expires_at < now(); '
                           'delete from app_check.challenges where expires_at < now(); '
-                          'delete from app_check.request_counts where minute < date_trunc(''minute'', now())');
+                          'delete from app_check.request_counts where minute < date_trunc(''minute'', now()); '
+                          'delete from app_check.exchange_counts where hour < now() - interval ''90 days''');
   end if;
 end
 $$;
