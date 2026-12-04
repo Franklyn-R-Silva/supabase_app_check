@@ -192,6 +192,8 @@ PostgREST, Storage, Functions and Auth requests then carry the `x-app-check` hea
 
 The package depends on `http`, not on `supabase_flutter`, so it does not pin your `supabase_flutter` version (older versions name the key `anonKey`).
 
+The [example app](example) runs this setup against one table.
+
 ## Flutter providers
 
 An `AppCheckProvider` turns a challenge from the exchange endpoint into a platform attestation. `SupabaseAppCheck` calls it for you; use a provider directly only if you call the exchange endpoint yourself.
