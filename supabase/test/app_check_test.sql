@@ -93,6 +93,8 @@ begin
          'rls on the tokens table';
   assert (select relrowsecurity from pg_class where oid = 'app_check.challenges'::regclass),
          'rls on the challenges table';
+  assert (select relrowsecurity from pg_class where oid = 'app_check.app_attest_keys'::regclass),
+         'rls on the app_attest_keys table';
   assert (select provolatile from pg_proc where oid = 'app_check.verified()'::regprocedure) = 's',
          'verified() is stable';
 end
@@ -109,9 +111,15 @@ begin
   foreach fn in array array['app_check.issue_token(text, text, interval)',
                             'app_check.issue_challenge()',
                             'app_check.consume_challenge(text)',
+                            'app_check.store_app_attest_key(bytea, text, bytea)',
+                            'app_check.app_attest_key(bytea)',
+                            'app_check.update_app_attest_counter(bytea, bigint)',
                             'public.app_check_issue_token(text, text, interval)',
                             'public.app_check_issue_challenge()',
-                            'public.app_check_consume_challenge(text)'] loop
+                            'public.app_check_consume_challenge(text)',
+                            'public.app_check_store_app_attest_key(bytea, text, bytea)',
+                            'public.app_check_app_attest_key(bytea)',
+                            'public.app_check_update_app_attest_counter(bytea, bigint)'] loop
     assert has_function_privilege('service_role', fn, 'execute'), 'service_role runs ' || fn;
     foreach who in array array['public', 'anon', 'authenticated'] loop
       assert not has_function_privilege(who, fn, 'execute'), who || ' cannot run ' || fn;
@@ -119,7 +127,7 @@ begin
   end loop;
   foreach who in array array['anon', 'authenticated'] loop
     assert has_function_privilege(who, 'app_check.verified()', 'execute'), who || ' runs verified()';
-    foreach tbl in array array['app_check.tokens', 'app_check.challenges'] loop
+    foreach tbl in array array['app_check.tokens', 'app_check.challenges', 'app_check.app_attest_keys'] loop
       foreach priv in array array['select', 'insert', 'update', 'delete', 'truncate'] loop
         assert not has_table_privilege(who, tbl, priv), who || ' ' || priv || ' on ' || tbl;
       end loop;
@@ -131,6 +139,8 @@ begin
          'service_role goes through issue_token, not the table';
   assert not has_table_privilege('service_role', 'app_check.challenges', 'select'),
          'service_role goes through the challenge functions, not the table';
+  assert not has_table_privilege('service_role', 'app_check.app_attest_keys', 'select'),
+         'service_role goes through the key functions, not the table';
 end
 $$;
 
@@ -148,6 +158,13 @@ begin
     perform test.expect_error('select public.app_check_issue_challenge()', '42501');
     perform test.expect_error($q$select app_check.consume_challenge('x')$q$, '42501');
     perform test.expect_error($q$select public.app_check_consume_challenge('x')$q$, '42501');
+    perform test.expect_error('select * from app_check.app_attest_keys', '42501');
+    perform test.expect_error($q$select app_check.store_app_attest_key('\x01', 'a', '\x02')$q$, '42501');
+    perform test.expect_error($q$select public.app_check_store_app_attest_key('\x01', 'a', '\x02')$q$, '42501');
+    perform test.expect_error($q$select * from app_check.app_attest_key('\x01')$q$, '42501');
+    perform test.expect_error($q$select * from public.app_check_app_attest_key('\x01')$q$, '42501');
+    perform test.expect_error($q$select app_check.update_app_attest_counter('\x01', 1)$q$, '42501');
+    perform test.expect_error($q$select public.app_check_update_app_attest_counter('\x01', 1)$q$, '42501');
   end loop;
   perform test.act_as('postgres');
 end
@@ -313,6 +330,71 @@ begin
 
   perform dblink_exec('first', 'commit');
   assert not (select ok from dblink_get_result('second') as t(ok boolean)), 'the second consume';
+  perform dblink_disconnect('first');
+  perform dblink_disconnect('second');
+end
+$$;
+
+\echo '== App Attest keys: stored once with counter 0, counter only moves forward'
+do $$
+declare
+  v_key   bytea := sha256('public key one');
+  v_other bytea := sha256('another key');
+begin
+  perform test.act_as('service_role');
+  assert public.app_check_store_app_attest_key(v_key, 'TEAMID.com.example.app', '\x04aa'),
+         'the attested key is stored';
+  assert (select count(*) from public.app_check_app_attest_key(v_other)) = 0, 'an unknown key: no row';
+  assert (select row(public_key, counter)::text from public.app_check_app_attest_key(v_key))
+         = row('\x04aa'::bytea, 0::bigint)::text, 'the key, counter 0';
+
+  assert public.app_check_update_app_attest_counter(v_key, 1), 'counter 0 -> 1';
+  assert not public.app_check_update_app_attest_counter(v_key, 1), 'the same counter again';
+  assert not public.app_check_update_app_attest_counter(v_key, 0), 'a lower counter';
+  assert not public.app_check_update_app_attest_counter(v_key, null), 'null';
+  assert not public.app_check_update_app_attest_counter(v_other, 5), 'an unknown key';
+  assert public.app_check_update_app_attest_counter(v_key, 4294967295), 'up to the largest uint32';
+
+  -- A second attestation of the same key id must not reset the counter.
+  assert not public.app_check_store_app_attest_key(v_key, 'TEAMID.com.example.other', '\x04bb'),
+         'a stored key is not replaced';
+  assert (select row(public_key, counter)::text from public.app_check_app_attest_key(v_key))
+         = row('\x04aa'::bytea, 4294967295::bigint)::text, 'same key, counter kept';
+  perform test.act_as('postgres');
+  assert (select app_id from app_check.app_attest_keys where key_id = v_key) = 'TEAMID.com.example.app',
+         'the app id is kept too';
+end
+$$;
+
+\echo '== two concurrent counter updates to the same value: only the first gets true'
+do $$
+declare
+  v_conn   text := format('host=127.0.0.1 dbname=%s user=%s', current_database(), current_user);
+  v_update text := format('select public.app_check_update_app_attest_counter(%L, 7)', sha256('concurrent key'));
+  v_pid    int;
+begin
+  perform dblink_connect('first', v_conn);
+  perform dblink_connect('second', v_conn);
+  -- Stored and committed on its own connection, so both sessions see it.
+  assert (select ok from dblink('first', format('select app_check.store_app_attest_key(%L, %L, %L)',
+                                 sha256('concurrent key'), 'TEAMID.com.example.app', '\x04'::bytea))
+                     as t(ok boolean)), 'the key is stored';
+  perform dblink_exec('first', 'set role service_role');
+  perform dblink_exec('second', 'set role service_role');
+
+  perform dblink_exec('first', 'begin');
+  assert (select ok from dblink('first', v_update) as t(ok boolean)), 'the first update';
+
+  select pid into v_pid from dblink('second', 'select pg_backend_pid()') as t(pid int);
+  perform dblink_send_query('second', v_update);
+  for i in 1..500 loop
+    exit when cardinality(pg_blocking_pids(v_pid)) > 0;
+    perform pg_sleep(0.01);
+  end loop;
+  assert cardinality(pg_blocking_pids(v_pid)) > 0, 'the second update waits for the first';
+
+  perform dblink_exec('first', 'commit');
+  assert not (select ok from dblink_get_result('second') as t(ok boolean)), 'the second update';
   perform dblink_disconnect('first');
   perform dblink_disconnect('second');
 end

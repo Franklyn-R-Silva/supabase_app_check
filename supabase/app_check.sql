@@ -9,13 +9,15 @@
 -- sha256 of each token, so a leaked row cannot be replayed.
 --
 -- How to use:
---   - The Edge Function (service_role) calls the public wrappers at the end of
---     this file through supabase-js rpc(), so the app_check schema does not
---     have to be exposed in the Data API:
+--   - The app-check Edge Function (service_role) calls the public wrappers at
+--     the end of this file through PostgREST rpc (POST /rest/v1/rpc/<name>),
+--     so the app_check schema does not have to be exposed in the Data API:
 --       rpc('app_check_issue_challenge') before the attestation: a challenge
 --         the app embeds in it;
 --       rpc('app_check_consume_challenge', { p_challenge }) with the
 --         attestation: true once, false after that or once expired;
+--       rpc('app_check_store_app_attest_key'), rpc('app_check_app_attest_key')
+--         and rpc('app_check_update_app_attest_counter') for App Attest keys;
 --       rpc('app_check_issue_token', { p_app_id: 'com.example.app',
 --         p_platform: 'android' }) after verifying it: the token, once; the
 --         app sends it in the x-app-check header.
@@ -153,14 +155,85 @@ begin
 end;
 $$;
 
+-- App Attest keys, stored by the exchange after the key's attestation and
+-- used for its later assertions. key_id is the raw 32-byte key id (SHA-256
+-- of public_key), public_key the uncompressed P-256 point, counter the last
+-- accepted assertion counter. No policies and no grants, as for tokens.
+create table if not exists app_check.app_attest_keys (
+  key_id     bytea primary key,
+  app_id     text not null,
+  public_key bytea not null,
+  counter    bigint not null default 0,
+  created_at timestamptz not null default now()
+);
+
+alter table app_check.app_attest_keys enable row level security;
+revoke all on table app_check.app_attest_keys from public, anon, authenticated, service_role;
+
+-- Stores a key after its attestation, counter 0. A key that is already stored
+-- is left as it is (false), so its counter can never go back to 0.
+create or replace function app_check.store_app_attest_key(
+  p_key_id     bytea,
+  p_app_id     text,
+  p_public_key bytea
+)
+returns boolean
+language plpgsql
+volatile
+security definer
+set search_path = ''
+as $$
+begin
+  insert into app_check.app_attest_keys (key_id, app_id, public_key)
+  values (p_key_id, p_app_id, p_public_key)
+  on conflict (key_id) do nothing;
+  return found;
+end;
+$$;
+
+-- The stored key and counter, or no row.
+create or replace function app_check.app_attest_key(p_key_id bytea)
+returns table (public_key bytea, counter bigint)
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select k.public_key, k.counter from app_check.app_attest_keys k where k.key_id = p_key_id
+$$;
+
+-- Moves the counter forward after an assertion verified with the counter the
+-- exchange read. True only if it was lower: of two concurrent assertions with
+-- the same counter, the second waits for the first's row lock, then finds the
+-- counter already there and gets false.
+create or replace function app_check.update_app_attest_counter(p_key_id bytea, p_counter bigint)
+returns boolean
+language plpgsql
+volatile
+security definer
+set search_path = ''
+as $$
+begin
+  update app_check.app_attest_keys set counter = p_counter
+   where key_id = p_key_id and counter < p_counter;
+  return found;
+end;
+$$;
+
 revoke all on function app_check.issue_token(text, text, interval) from public, anon, authenticated;
 revoke all on function app_check.verified() from public, anon, authenticated;
 revoke all on function app_check.issue_challenge() from public, anon, authenticated;
 revoke all on function app_check.consume_challenge(text) from public, anon, authenticated;
+revoke all on function app_check.store_app_attest_key(bytea, text, bytea) from public, anon, authenticated;
+revoke all on function app_check.app_attest_key(bytea) from public, anon, authenticated;
+revoke all on function app_check.update_app_attest_counter(bytea, bigint) from public, anon, authenticated;
 grant execute on function app_check.issue_token(text, text, interval) to service_role;
 grant execute on function app_check.verified() to anon, authenticated, service_role;
 grant execute on function app_check.issue_challenge() to service_role;
 grant execute on function app_check.consume_challenge(text) to service_role;
+grant execute on function app_check.store_app_attest_key(bytea, text, bytea) to service_role;
+grant execute on function app_check.app_attest_key(bytea) to service_role;
+grant execute on function app_check.update_app_attest_counter(bytea, bigint) to service_role;
 
 -- What the Edge Function calls with supabase-js rpc(). The Data API exposes
 -- public, not app_check, so these thin wrappers save a setup step. They run
@@ -197,14 +270,51 @@ as $$
   select app_check.consume_challenge(p_challenge)
 $$;
 
+create or replace function public.app_check_store_app_attest_key(
+  p_key_id     bytea,
+  p_app_id     text,
+  p_public_key bytea
+)
+returns boolean
+language sql
+volatile
+set search_path = ''
+as $$
+  select app_check.store_app_attest_key(p_key_id, p_app_id, p_public_key)
+$$;
+
+create or replace function public.app_check_app_attest_key(p_key_id bytea)
+returns table (public_key bytea, counter bigint)
+language sql
+stable
+set search_path = ''
+as $$
+  select * from app_check.app_attest_key(p_key_id)
+$$;
+
+create or replace function public.app_check_update_app_attest_counter(p_key_id bytea, p_counter bigint)
+returns boolean
+language sql
+volatile
+set search_path = ''
+as $$
+  select app_check.update_app_attest_counter(p_key_id, p_counter)
+$$;
+
 -- service_role only. Supabase's default privileges grant execute on every new
 -- public function to anon and authenticated; these revokes take that back.
 revoke all on function public.app_check_issue_token(text, text, interval) from public, anon, authenticated;
 revoke all on function public.app_check_issue_challenge() from public, anon, authenticated;
 revoke all on function public.app_check_consume_challenge(text) from public, anon, authenticated;
+revoke all on function public.app_check_store_app_attest_key(bytea, text, bytea) from public, anon, authenticated;
+revoke all on function public.app_check_app_attest_key(bytea) from public, anon, authenticated;
+revoke all on function public.app_check_update_app_attest_counter(bytea, bigint) from public, anon, authenticated;
 grant execute on function public.app_check_issue_token(text, text, interval) to service_role;
 grant execute on function public.app_check_issue_challenge() to service_role;
 grant execute on function public.app_check_consume_challenge(text) to service_role;
+grant execute on function public.app_check_store_app_attest_key(bytea, text, bytea) to service_role;
+grant execute on function public.app_check_app_attest_key(bytea) to service_role;
+grant execute on function public.app_check_update_app_attest_counter(bytea, bigint) to service_role;
 
 -- Scheduled only where pg_cron is installed, so the file loads without it.
 -- Same name, same job: running the file again updates it.
