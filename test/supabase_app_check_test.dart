@@ -354,10 +354,7 @@ void main() {
       final backend = FakeBackend();
       final provider = FakeProvider([const TurnstileToken('turnstile')]);
 
-      expect(
-        await appCheck(backend, provider).getLimitedUseToken(),
-        'token-1',
-      );
+      expect(await appCheck(backend, provider).getLimitedUseToken(), 'token-1');
 
       expect(jsonDecode(backend.exchanges.single.body), {
         'challenge': 'challenge-1',

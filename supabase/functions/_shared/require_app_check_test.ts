@@ -232,7 +232,13 @@ Deno.test("headers, such as the function's CORS headers, go on every refusal", a
         method: "POST",
         headers: { "x-app-check": token },
       }),
-      { supabaseUrl: SUPABASE_URL, apiKey: KEY, fetch: db.fetch, consume, headers: cors },
+      {
+        supabaseUrl: SUPABASE_URL,
+        apiKey: KEY,
+        fetch: db.fetch,
+        consume,
+        headers: cors,
+      },
     );
   for (
     const [response, status, error] of [
