@@ -10,12 +10,14 @@ import { assert, assertEquals, assertMatch } from "jsr:@std/assert@1.0.19";
 import { concat } from "jsr:@std/bytes@1.0.6";
 import { encodeCbor } from "jsr:@std/cbor@0.1.10";
 import { p256 } from "npm:@noble/curves@2.4.0/nist.js";
+import { hmac } from "npm:@noble/hashes@2.4.0/hmac.js";
 import { sha256 } from "npm:@noble/hashes@2.4.0/sha2.js";
 import { APP_ID, DEV, NOW } from "../_shared/app_attest_fixtures.ts";
 import { handle } from "./handler.ts";
 
 const SUPABASE_URL = "https://project.supabase.co";
 const SERVICE_KEY = "service-role-key";
+const SECRET_KEY = "sb_secret_default";
 const PACKAGE = "com.example.app";
 const DIGEST = "-sYXRdwJA3hvue3mKpYrOZ9zSPC7b4mbgzJmdZEDO5w";
 
@@ -86,6 +88,8 @@ function backend(env = ENV, now = NOW) {
     tokens: [] as Record<string, unknown>[],
     /** Requests per p_ip_hash, all in one minute. */
     counts: new Map<string, number>(),
+    /** The apikey headers PostgREST got. */
+    apikeys: new Set<string>(),
     /** rpc names called, in order, except app_check_count_exchange. */
     calls: [] as string[],
     /** Exchanges counted, as "platform appVersion verdict". */
@@ -124,8 +128,14 @@ function backend(env = ENV, now = NOW) {
     assert(url.startsWith(prefix), url);
     const headers = new Headers(init?.headers);
     assertEquals(init?.method, "POST");
-    assertEquals(headers.get("apikey"), SERVICE_KEY);
-    assertEquals(headers.get("authorization"), `Bearer ${SERVICE_KEY}`);
+    const apikey = headers.get("apikey")!;
+    db.apikeys.add(apikey);
+    // A legacy service_role key is also the bearer token; a secret key, which
+    // is not a JWT, goes in apikey only.
+    assertEquals(
+      headers.get("authorization"),
+      apikey.startsWith("sb_secret_") ? null : `Bearer ${apikey}`,
+    );
     assertEquals(headers.get("content-type"), "application/json");
     assert(init?.signal, "a hung database must time out");
     const fn = url.slice(prefix.length);
@@ -717,14 +727,19 @@ Deno.test("debug: an unlisted token is 401 unknown_debug_token, not logged", asy
   assert(logs.includes("app-check: 401 unknown_debug_token"));
 });
 
-Deno.test("debug: without APP_CHECK_DEBUG_TOKENS it is off, 401 debug_disabled", async () => {
+Deno.test("debug: without APP_CHECK_DEBUG_TOKENS it is off, and answers as for an unknown token", async () => {
   for (const tokens of [undefined, "", " , "]) {
     const { db, call } = backend(debugEnv(tokens));
+    logs.length = 0;
+    // Not debug_disabled: anyone could learn whether debug is on.
     assertEquals(await call("exchange", debug(DEBUG_TOKEN)), {
       status: 401,
-      body: { error: "debug_disabled" },
+      body: { error: "unknown_debug_token" },
     }, JSON.stringify(tokens));
     assertEquals(db.calls, []);
+    // The log and the metrics still tell the two apart.
+    assert(logs.includes("app-check: 401 debug_disabled"));
+    assertEquals(db.metrics, ["debug unknown rejected:debug_disabled"]);
   }
 });
 
@@ -829,6 +844,7 @@ Deno.test("missing or invalid secrets are a 503 that names them", async () => {
   const cases: [Record<string, string | undefined>, string][] = [
     [{ SUPABASE_URL: undefined }, "SUPABASE_URL"],
     [{ SUPABASE_SERVICE_ROLE_KEY: "" }, "SUPABASE_SERVICE_ROLE_KEY"],
+    [{ SUPABASE_SECRET_KEYS: '{"default": "s3cr3t"' }, "SUPABASE_SECRET_KEYS"],
     [{ PLAY_INTEGRITY_PACKAGE_NAME: undefined }, "PLAY_INTEGRITY_PACKAGE_NAME"],
     [
       { PLAY_INTEGRITY_CERTIFICATE_DIGEST: "FA:C6:17:45" },
@@ -1017,6 +1033,40 @@ Deno.test("an IPv6 /64 counts as one address, and the database gets a keyed hash
   for (const hash of db.counts.keys()) assertMatch(hash, /^\\x[0-9a-f]{64}$/);
   // Not a plain SHA-256, which anyone could reverse over the IPv4 space.
   assert(!db.counts.has(bytea(sha256(utf8(IP)))));
+});
+
+Deno.test("the database gets the default secret key, else the legacy service_role key", async () => {
+  const keys = JSON.stringify({
+    default: SECRET_KEY,
+    other: "sb_secret_other",
+  });
+  const cases: [Record<string, string | undefined>, string][] = [
+    // A project with the legacy keys disabled.
+    [
+      { SUPABASE_SECRET_KEYS: keys, SUPABASE_SERVICE_ROLE_KEY: undefined },
+      SECRET_KEY,
+    ],
+    [{ SUPABASE_SECRET_KEYS: keys }, SECRET_KEY],
+    // A project with no secret key yet.
+    [{ SUPABASE_SECRET_KEYS: "{}" }, SERVICE_KEY],
+    [{}, SERVICE_KEY],
+  ];
+  for (const [change, key] of cases) {
+    const { db, call } = backend({ ...debugEnv(DEBUG_TOKEN), ...change });
+    assertEquals((await call("challenge", undefined, "POST", IP)).status, 200);
+    assertEquals(
+      (await call("exchange", debug(DEBUG_TOKEN), "POST", IP)).status,
+      200,
+    );
+    assertEquals([...db.apikeys], [key], key);
+    assertEquals(db.metrics, ["debug unknown debug"], key);
+    // The rate limit's hash is keyed with it too.
+    assertEquals(
+      [...db.counts.keys()],
+      [bytea(hmac(sha256, utf8(key), utf8(IP)))],
+      key,
+    );
+  }
 });
 
 Deno.test("without cf-connecting-ip nothing is counted, and verification is unchanged", async () => {
