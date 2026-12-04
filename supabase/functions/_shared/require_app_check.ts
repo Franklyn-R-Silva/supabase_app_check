@@ -107,7 +107,11 @@ export async function requireAppCheck(
         method: "POST",
         headers: {
           apikey: apiKey,
-          authorization: `Bearer ${apiKey}`,
+          // As the Flutter client: an sb_ key is not a JWT, and Supabase
+          // rejects it as a Bearer token.
+          ...(apiKey.startsWith("sb_")
+            ? {}
+            : { authorization: `Bearer ${apiKey}` }),
           "content-type": "application/json",
           [header]: token,
         },

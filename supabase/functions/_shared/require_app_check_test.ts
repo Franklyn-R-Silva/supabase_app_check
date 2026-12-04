@@ -33,9 +33,10 @@ function fakePostgres(
     assertEquals(init?.body, "{}");
     assert(init?.signal instanceof AbortSignal, "a timeout");
     const headers = new Headers(init?.headers);
-    // The function's own key, never the client's.
+    // The function's own key, never the client's; a publishable key in
+    // apikey only.
     assertEquals(headers.get("apikey"), KEY);
-    assertEquals(headers.get("authorization"), `Bearer ${KEY}`);
+    assertEquals(headers.get("authorization"), null);
     assertEquals(headers.get("content-type"), "application/json");
     const token = headers.get(
       consume ? "x-app-check-limited-use" : "x-app-check",
@@ -239,6 +240,31 @@ Deno.test("consume: reads x-app-check-limited-use, never x-app-check", async () 
   );
   await assertDenied(response, 401, "limited_use_token_required");
   assertEquals(db.calls, []);
+});
+
+Deno.test("a legacy JWT key also goes in Authorization: Bearer", async () => {
+  const legacy = "eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYW5vbiJ9.signature";
+  const sent: Headers[] = [];
+  for (const apiKey of [KEY, legacy]) {
+    await requireAppCheck(
+      new Request(`${SUPABASE_URL}/functions/v1/send-email`, {
+        headers: { "x-app-check": newToken() },
+      }),
+      {
+        supabaseUrl: SUPABASE_URL,
+        apiKey,
+        fetch: (_, init) => {
+          sent.push(new Headers(init?.headers));
+          return Promise.resolve(Response.json(true));
+        },
+      },
+    );
+  }
+  assertEquals(sent.map((h) => h.get("apikey")), [KEY, legacy]);
+  assertEquals(sent.map((h) => h.get("authorization")), [
+    null,
+    `Bearer ${legacy}`,
+  ]);
 });
 
 Deno.test("headers, such as the function's CORS headers, go on every refusal", async () => {
