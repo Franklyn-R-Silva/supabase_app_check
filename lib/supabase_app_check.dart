@@ -1,13 +1,24 @@
 /// App Check for Supabase: the device side.
 ///
+/// [SupabaseAppCheck] is the `http.Client` to pass to `Supabase.initialize`:
+/// it keeps an App Check token and sends it in the `x-app-check` header.
+///
 /// An [AppCheckProvider] turns a server challenge into a platform
 /// attestation: [PlayIntegrityProvider] on Android, [AppAttestProvider] on
 /// iOS. Both bind the attestation to SHA-256(challenge), which is what the
 /// exchange Edge Function checks.
 library;
 
+import 'dart:convert';
+import 'dart:developer' as developer;
+import 'dart:math';
+
+import 'package:clock/clock.dart';
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:http/http.dart' as http;
+import 'package:http_parser/http_parser.dart';
 
 const _channel = MethodChannel('supabase_app_check');
 
@@ -167,3 +178,257 @@ class AppAttestProvider implements AppCheckProvider {
 // the plugin sends as the error details.
 const _invalidKey = '3';
 const _deviceCheckErrorDomain = 'com.apple.devicecheck.error';
+
+/// An `http.Client` that adds an App Check token to every request in the
+/// `x-app-check` header. Pass it to `Supabase.initialize(httpClient: ...)`,
+/// and only to Supabase: the token is for this project.
+///
+/// The token is fetched on the first request, kept in memory and refreshed
+/// five minutes before it expires. Concurrent requests share one refresh.
+/// When no token can be had (attestation or exchange failed, or took longer
+/// than 15 seconds), the request goes out without the header and the backend
+/// decides; refreshes then back off from 30 seconds up to 32 minutes.
+class SupabaseAppCheck extends http.BaseClient {
+  /// Creates the client for the Supabase project at [url], with the same
+  /// [publishableKey] (or legacy anon key) given to `Supabase.initialize`.
+  ///
+  /// The provider is [PlayIntegrityProvider] on Android, which needs
+  /// [cloudProjectNumber], and [AppAttestProvider] on iOS. Other platforms
+  /// get no token. [provider] replaces that choice. [httpClient] sends both
+  /// the app's requests and the exchange calls.
+  SupabaseAppCheck.initialize({
+    required String url,
+    required String publishableKey,
+    int? cloudProjectNumber,
+    AppCheckProvider? provider,
+    http.Client? httpClient,
+  }) : _url = url,
+       _key = publishableKey,
+       _provider = provider ?? _platformProvider(cloudProjectNumber),
+       _inner = httpClient ?? http.Client();
+
+  final String _url;
+  final String _key;
+  final AppCheckProvider? _provider;
+
+  // The exchange calls use it directly: through send() they would wait for
+  // the refresh they are part of.
+  final http.Client _inner;
+
+  _Token? _token;
+  Future<String?>? _refreshing;
+  DateTime? _retryAt;
+  var _failures = 0;
+
+  /// The current App Check token, or `null` when none could be obtained.
+  ///
+  /// Starts a refresh when the token is about to expire; a caller waits for
+  /// it only once the token has expired.
+  Future<String?> getToken() async {
+    if (_provider == null) return null;
+    final now = clock.now();
+    final token = _token;
+    if (token != null && now.isBefore(token.refreshAt)) return token.value;
+    final valid = token != null && now.isBefore(token.expiresAt)
+        ? token.value
+        : null;
+    final retryAt = _retryAt;
+    if (_refreshing == null && retryAt != null && now.isBefore(retryAt)) {
+      return valid;
+    }
+    final refreshing = _refreshing ??= _refresh();
+    return valid ?? await refreshing;
+  }
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) async {
+    final token = await getToken();
+    if (token != null) request.headers[_header] = token;
+    final response = await _inner.send(request);
+    // Only a buffered body can be sent again (not uploads or streams).
+    if (token == null ||
+        response.statusCode != 401 ||
+        request is! http.Request) {
+      return response;
+    }
+    final body = await response.stream.toBytes();
+    if (_isAppCheckRequired(body)) {
+      // A concurrent request may have replaced the token already.
+      if (_token?.value == token) _token = null;
+      final retryToken = await getToken();
+      if (retryToken != null) {
+        return _inner.send(_copy(request)..headers[_header] = retryToken);
+      }
+    }
+    return http.StreamedResponse(
+      http.ByteStream.fromBytes(body),
+      response.statusCode,
+      contentLength: body.length,
+      request: response.request,
+      headers: response.headers,
+      isRedirect: response.isRedirect,
+      persistentConnection: response.persistentConnection,
+      reasonPhrase: response.reasonPhrase,
+    );
+  }
+
+  @override
+  void close() => _inner.close();
+
+  Future<String?> _refresh() async {
+    try {
+      final token = _token = await _exchange(_provider!).timeout(_timeout);
+      _failures = 0;
+      return token.value;
+    } catch (error) {
+      // Backing off keeps a broken device from spending Play Integrity quota.
+      _retryAt = clock.now().add(Duration(seconds: 30 << min(_failures++, 6)));
+      developer.log(
+        'App Check token refresh failed',
+        name: 'supabase_app_check',
+        error: error,
+      );
+      return null;
+    } finally {
+      _refreshing = null;
+    }
+  }
+
+  Future<_Token> _exchange(
+    AppCheckProvider provider, {
+    bool keyDeleted = false,
+  }) async {
+    final challenge = (await _post('challenge')).json['challenge'] as String;
+    final attestation = await provider.attest(utf8.encode(challenge));
+    final _Response response;
+    try {
+      response = await _post('exchange', {
+        'challenge': challenge,
+        ...switch (attestation) {
+          PlayIntegrityToken(:final token) => {
+            'platform': 'android',
+            'integrityToken': token,
+          },
+          AppAttestAttestation(:final keyId, :final attestationObject) => {
+            'platform': 'ios',
+            'keyId': keyId,
+            'attestation': base64.encode(attestationObject),
+          },
+          AppAttestAssertion(:final keyId, :final assertion) => {
+            'platform': 'ios',
+            'keyId': keyId,
+            'assertion': base64.encode(assertion),
+          },
+        },
+      });
+    } on _Rejected catch (e) {
+      if (e.error != 'unknown_key' ||
+          keyDeleted ||
+          provider is! AppAttestProvider) {
+        rethrow;
+      }
+      // The backend never stored this key: attest a new one, once.
+      await provider.deleteKey();
+      return _exchange(provider, keyDeleted: true);
+    }
+
+    // The lifetime is measured on the server's clock, so a device clock that
+    // is off by hours neither keeps an expired token nor refreshes each time.
+    final now = clock.now();
+    var serverNow = now;
+    final date = response.headers['date'];
+    if (date != null) {
+      try {
+        serverNow = parseHttpDate(date);
+      } on FormatException {
+        // Keep the device clock.
+      }
+    }
+    final lifetime = DateTime.parse(
+      response.json['expiresAt'] as String,
+    ).difference(serverNow);
+    if (lifetime <= Duration.zero) {
+      throw FormatException('expiresAt is in the past', response.json);
+    }
+    final early = lifetime < _refreshEarly * 2 ? lifetime ~/ 2 : _refreshEarly;
+    return (
+      value: response.json['token'] as String,
+      refreshAt: now.add(lifetime - early),
+      expiresAt: now.add(lifetime),
+    );
+  }
+
+  Future<_Response> _post(String route, [Map<String, String>? body]) async {
+    final response = await _inner.post(
+      Uri.parse('$_url/functions/v1/app-check/$route'),
+      headers: {
+        'apikey': _key,
+        // Like supabase-dart: the new sb_ keys are not JWTs, so no Bearer.
+        if (!_key.startsWith('sb_')) 'Authorization': 'Bearer $_key',
+        'Content-Type': 'application/json',
+      },
+      body: body == null ? null : jsonEncode(body),
+    );
+    final json = jsonDecode(response.body);
+    if (json is! Map<String, Object?>) {
+      throw FormatException('not a JSON object', response.body);
+    }
+    if (response.statusCode != 200) {
+      throw _Rejected(response.statusCode, json['error']);
+    }
+    return (json: json, headers: response.headers);
+  }
+}
+
+const _header = 'x-app-check';
+const _refreshEarly = Duration(minutes: 5);
+const _timeout = Duration(seconds: 15);
+
+typedef _Token = ({String value, DateTime refreshAt, DateTime expiresAt});
+typedef _Response = ({Map<String, Object?> json, Map<String, String> headers});
+
+/// A non-200 answer from the exchange function.
+final class _Rejected implements Exception {
+  _Rejected(this.status, this.error);
+
+  final int status;
+  final Object? error;
+
+  @override
+  String toString() => 'App Check exchange failed: HTTP $status $error';
+}
+
+AppCheckProvider? _platformProvider(int? cloudProjectNumber) {
+  if (kIsWeb) return null;
+  return switch (defaultTargetPlatform) {
+    TargetPlatform.android => PlayIntegrityProvider(
+      cloudProjectNumber:
+          cloudProjectNumber ??
+          (throw ArgumentError.notNull('cloudProjectNumber')),
+    ),
+    TargetPlatform.iOS => const AppAttestProvider(),
+    _ => null,
+  };
+}
+
+/// Whether [body] is `{"error": "app_check_required"}`, the 401 that
+/// requireAppCheck answers for a token it does not accept.
+bool _isAppCheckRequired(List<int> body) {
+  try {
+    return switch (jsonDecode(utf8.decode(body))) {
+      {'error': 'app_check_required'} => true,
+      _ => false,
+    };
+  } on FormatException {
+    return false;
+  }
+}
+
+/// A copy of [request] that can be sent again.
+http.Request _copy(http.Request request) =>
+    http.Request(request.method, request.url)
+      ..headers.addAll(request.headers)
+      ..bodyBytes = request.bodyBytes
+      ..followRedirects = request.followRedirects
+      ..maxRedirects = request.maxRedirects
+      ..persistentConnection = request.persistentConnection;
