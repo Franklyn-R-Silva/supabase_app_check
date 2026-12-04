@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.0
 
 First release: App Check for Supabase, without Firebase. One Flutter package, one Edge Function and one SQL file, all in your own Supabase project.
 
