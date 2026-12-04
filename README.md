@@ -31,7 +31,10 @@ const { data: token, error } = await supabase.rpc("app_check_issue_token", {
 
 The script revokes them from `anon` and `authenticated` (Supabase grants execute on new `public` functions to both by default), and they run as the caller, so even a grant to `anon` by mistake is refused by the `service_role`-only functions underneath.
 
-A challenge is 43 characters of base64url. The app uses the string as it is, never base64-decoded: its UTF-8 bytes are the App Attest `challenge` (attestation) and `clientData` (assertion), hashed into `clientDataHash`; the string itself is the Play Integrity `requestHash`.
+A challenge is 43 characters of base64url. Both platforms bind the SHA-256 of its UTF-8 bytes (never base64-decoded):
+
+- App Attest: the UTF-8 bytes are the attestation `challenge` and the assertion `clientData`; the app passes their SHA-256 as `clientDataHash`.
+- Play Integrity: the `requestHash` is that SHA-256 in lowercase hex (64 characters), following Google's advice to send a hash of the request.
 
 Require it in RLS policies, wrapped in `select` so Postgres runs it once per query instead of once per row:
 

@@ -114,9 +114,9 @@ alter table app_check.challenges enable row level security;
 revoke all on table app_check.challenges from public, anon, authenticated, service_role;
 
 -- Returns a new challenge, 43 characters of base64url, valid for 5 minutes.
--- The app uses the string as is, never base64-decoded: its UTF-8 bytes are
--- the App Attest `challenge` (attestation) and `clientData` (assertion), and
--- the string itself is the Play Integrity `requestHash`.
+-- Both platforms bind its UTF-8 bytes, never base64-decoded: they are the App
+-- Attest `challenge` (attestation) and `clientData` (assertion), and the Play
+-- Integrity `requestHash` is their SHA-256 in lowercase hex.
 create or replace function app_check.issue_challenge()
 returns text
 language plpgsql
