@@ -321,6 +321,24 @@ void main() {
       expect(headers(backend.appRequests), ['token-1', 'token-1']);
     });
 
+    clockTest('sends the token only to the Supabase origin', () async {
+      final backend = FakeBackend();
+      final client = appCheck(backend, FakeProvider());
+
+      for (final url in [
+        'https://api.example.com/v1/charge',
+        'https://ref.supabase.co.example.com/rest/v1/todos',
+        'http://ref.supabase.co/rest/v1/todos',
+        'https://ref.supabase.co:8443/rest/v1/todos',
+      ]) {
+        await client.get(Uri.parse(url));
+      }
+      expect(backend.exchanges, isEmpty);
+      await client.get(Uri.parse('https://REF.supabase.co:443/rest/v1/todos'));
+
+      expect(headers(backend.appRequests), [null, null, null, null, 'token-1']);
+    });
+
     clockTest(
       'sends a new sb_ key as apikey only, like supabase-dart',
       () async {
@@ -428,10 +446,12 @@ void main() {
       expect(headers(backend.appRequests), [null, null, null, null, 'token-1']);
     });
 
-    clockTest('app_check_unavailable or another 401 keeps the key', () async {
+    clockTest('unavailable, another 401 or a 5xx keeps the key', () async {
       for (final answer in [
         jsonResponse({'error': 'app_check_unavailable'}, status: 503),
         jsonResponse({'error': 'counter_replay'}, status: 401),
+        // A proxy's JSON error page, not the exchange function.
+        jsonResponse({'error': 'unknown_key'}, status: 502),
       ]) {
         final backend = FakeBackend()..exchangeAnswers.add(answer);
         final provider = FakeProvider([AppAttestAssertion('key-1', bytes)]);
@@ -587,6 +607,35 @@ void main() {
         'token-2',
       ]);
       expect(backend.exchanges, hasLength(2));
+    });
+
+    clockTest('a rejected resend backs off instead of exchanging', () async {
+      // Tokens from another environment: the backend rejects every one.
+      final backend = FakeBackend()
+        ..app = (_) =>
+            jsonResponse({'error': 'app_check_required'}, status: 401);
+      final client = appCheck(backend, FakeProvider());
+
+      await client.get(todos); // token-1, token-2 rejected: 30 s backoff
+      await client.get(todos); // token-2 again, rejected: no resend
+      await client.get(todos); // no token
+      expect(backend.exchanges, hasLength(2));
+
+      now = now.add(const Duration(seconds: 30));
+      await client.get(todos); // token-3, token-4 rejected: 60 s backoff
+      now = now.add(const Duration(seconds: 59));
+      await client.get(todos);
+
+      expect(backend.exchanges, hasLength(4));
+      expect(headers(backend.appRequests), [
+        'token-1',
+        'token-2',
+        'token-2',
+        null,
+        'token-3',
+        'token-4',
+        'token-4',
+      ]);
     });
 
     clockTest('does not resend an upload, whose body is a stream', () async {
