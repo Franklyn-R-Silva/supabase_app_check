@@ -37,7 +37,9 @@ function fakePostgres(
     assertEquals(headers.get("apikey"), KEY);
     assertEquals(headers.get("authorization"), `Bearer ${KEY}`);
     assertEquals(headers.get("content-type"), "application/json");
-    const token = headers.get("x-app-check")!;
+    const token = headers.get(
+      consume ? "x-app-check-limited-use" : "x-app-check",
+    )!;
     calls.push(consume ? `consume ${token}` : token);
     return Promise.resolve(
       answer
@@ -52,7 +54,9 @@ function fakePostgres(
         headers: {
           apikey: "client-key",
           authorization: "Bearer client-jwt",
-          ...(token === undefined ? {} : { "x-app-check": token }),
+          ...(token === undefined
+            ? {}
+            : { [consume ? "x-app-check-limited-use" : "x-app-check"]: token }),
         },
       }),
       { supabaseUrl: SUPABASE_URL, apiKey: KEY, fetch, now, consume },
@@ -222,6 +226,21 @@ Deno.test("consume: a normal token is refused, even one in the cache", async () 
   assertEquals(db.calls.length, 2);
 });
 
+Deno.test("consume: reads x-app-check-limited-use, never x-app-check", async () => {
+  const db = fakePostgres();
+  const token = newToken();
+  db.limited.add(token);
+  const response = await requireAppCheck(
+    new Request(`${SUPABASE_URL}/functions/v1/pay`, {
+      method: "POST",
+      headers: { "x-app-check": token },
+    }),
+    { supabaseUrl: SUPABASE_URL, apiKey: KEY, fetch: db.fetch, consume: true },
+  );
+  await assertDenied(response, 401, "limited_use_token_required");
+  assertEquals(db.calls, []);
+});
+
 Deno.test("headers, such as the function's CORS headers, go on every refusal", async () => {
   const cors = { "access-control-allow-origin": "*" };
   const answers = [Response.json(false), new Response("down", { status: 500 })];
@@ -230,7 +249,9 @@ Deno.test("headers, such as the function's CORS headers, go on every refusal", a
     requireAppCheck(
       new Request(`${SUPABASE_URL}/functions/v1/send-email`, {
         method: "POST",
-        headers: { "x-app-check": token },
+        headers: {
+          [consume ? "x-app-check-limited-use" : "x-app-check"]: token,
+        },
       }),
       {
         supabaseUrl: SUPABASE_URL,

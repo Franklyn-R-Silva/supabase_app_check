@@ -34,10 +34,11 @@ export interface RequireAppCheckOptions {
   /** For tests: the current time in milliseconds. */
   now?: number;
   /**
-   * Requires a limited-use token (`getLimitedUseToken()` in the app) and uses
-   * it up through `app_check.consume()`: the same token is refused after
-   * that. Checked in Postgres on every call, never cached. A normal token is
-   * refused, with `limited_use_token_required`.
+   * Requires a limited-use token (`getLimitedUseToken()` in the app) in the
+   * `x-app-check-limited-use` header instead, and uses it up through
+   * `app_check.consume()`: the same token is refused after that. Checked in
+   * Postgres on every call, never cached. A normal token is refused, with
+   * `limited_use_token_required`.
    */
   consume?: boolean;
   /**
@@ -71,7 +72,8 @@ export async function requireAppCheck(
   const required = consume
     ? "limited_use_token_required"
     : "app_check_required";
-  const token = req.headers.get("x-app-check");
+  const header = consume ? "x-app-check-limited-use" : "x-app-check";
+  const token = req.headers.get(header);
   if (!token) return deny(401, required);
 
   const key = btoa(String.fromCharCode(
@@ -93,7 +95,7 @@ export async function requireAppCheck(
     if (!supabaseUrl || !apiKey) {
       throw new Error("SUPABASE_URL or the publishable key is not set");
     }
-    // PostgREST puts the forwarded x-app-check in request.headers, where
+    // PostgREST puts the forwarded header in request.headers, where
     // verified() and consume() read it. POST, not GET: a read replica load
     // balancer sends it to the primary, which has a token the moment it is
     // issued, and consume() needs a read-write transaction.
@@ -107,7 +109,7 @@ export async function requireAppCheck(
           apikey: apiKey,
           authorization: `Bearer ${apiKey}`,
           "content-type": "application/json",
-          "x-app-check": token,
+          [header]: token,
         },
         body: "{}",
         // A hung database is a 503 too, not a request held until the limit.

@@ -148,7 +148,7 @@ Flutter web cannot use Play Integrity or App Attest. Instead, the app gets a [Cl
 
 **What happens.** `TurnstileProvider` loads Cloudflare's `api.js` (unless the page already has), renders a widget with the challenge as its `cData` at the bottom of the page, above the Flutter view, with `appearance: interaction-only`, so it shows only when Cloudflare wants a click, and removes it once it has a token, or after 15 seconds; in that time Turnstile retries a failed run by itself, except after an error Cloudflare marks as not retryable (a wrong or disabled site key, a domain not on the widget, a wrong device clock: codes `110100`, `110110`, `110200`, `200100`, `400020`, `400021`, `400070`), which ends the run at once. `getLimitedUseToken()` works the same way, with a new widget run for each token. A visitor who must click has those 15 seconds; after that the request goes without the header and the client tries again after its [back-off](#flutter-client). The exchange consumes the challenge, asks siteverify about the token (5 seconds at most) and checks that its `cData` is that challenge: a token gets one App Check token, for the exchange it was made for. Web tokens have `platform` `web`; revoke them with `delete from app_check.tokens where platform = 'web';` or `where app_id = 'app.example.com'`.
 
-**Browsers ask first (CORS).** The `app-check` function answers browser preflights itself, and the Data API and Storage allow any request header, `x-app-check` included ([Supabase's gateway CORS](https://supabase.com/docs/guides/self-hosting/self-hosted-envoy), which matches the platform's). Your own Edge Functions decide for themselves: add `x-app-check` to their `Access-Control-Allow-Headers`, or browsers never send it, and pass your CORS headers to `requireAppCheck(req, { headers: corsHeaders })` (with `consume: true` too), or the browser hides its 401 from the app.
+**Browsers ask first (CORS).** The `app-check` function answers browser preflights itself, and the Data API and Storage allow any request header, `x-app-check` included ([Supabase's gateway CORS](https://supabase.com/docs/guides/self-hosting/self-hosted-envoy), which matches the platform's). Your own Edge Functions decide for themselves: add `x-app-check` to their `Access-Control-Allow-Headers` (and `x-app-check-limited-use` for [limited-use tokens](#limited-use-tokens-for-sensitive-calls)), or browsers never send it, and pass your CORS headers to `requireAppCheck(req, { headers: corsHeaders })` (with `consume: true` too), or the browser hides its 401 from the app.
 
 **Content Security Policy.** If your page sets one, allow `https://challenges.cloudflare.com` in `script-src` and `frame-src` ([Cloudflare's CSP page](https://developers.cloudflare.com/turnstile/reference/content-security-policy/)).
 
@@ -198,7 +198,7 @@ Deno.serve(async (req) => {
 | Status | Body | When | What the client should do |
 | --- | --- | --- | --- |
 | 401 | `{"error":"app_check_required"}` | No token, or one that was never issued, has expired or was revoked. | Get a new token. |
-| 401 | `{"error":"limited_use_token_required"}` | With `{ consume: true }`: no token, or not an unused, unexpired [limited-use token](#limited-use-tokens-for-sensitive-calls). | Get a new limited-use token. |
+| 401 | `{"error":"limited_use_token_required"}` | With `{ consume: true }`: no `x-app-check-limited-use` header, or not an unused, unexpired [limited-use token](#limited-use-tokens-for-sensitive-calls) in it. | Get a new limited-use token. |
 | 503 | `{"error":"app_check_unavailable"}` | The token could not be checked: database or network down, `app_check.sql` not installed. | Keep the token and retry later. |
 
 `{ headers }` adds headers to each of these responses, such as your function's CORS headers for [Flutter web](#web-cloudflare-turnstile).
@@ -211,7 +211,7 @@ Valid tokens are cached in each function instance for 60 seconds (by the token's
 
 A normal token works for an hour, so one copied off a genuine device can be replayed until it expires. For a call where that matters (sign-up, a payment, redeeming a coupon), send a **limited-use token**: a new token for that one call, which the backend uses up.
 
-Keep the `SupabaseAppCheck` you pass to `Supabase.initialize`, get a token right before the call, and send it in that call's `x-app-check` header. The client leaves a header you set as it is. `rpc(...).setHeader` needs `supabase_flutter` 2.7.0 or later (postgrest 2.2.0):
+Keep the `SupabaseAppCheck` you pass to `Supabase.initialize`, get a token right before the call, and send it in that call's `x-app-check-limited-use` header. The client adds the normal token in `x-app-check` as usual, so the policies that call `verified()` still let the call through. `rpc(...).setHeader` needs `supabase_flutter` 2.7.0 or later (postgrest 2.2.0):
 
 ```dart
 final appCheck = SupabaseAppCheck.initialize(
@@ -228,25 +228,28 @@ await Supabase.initialize(
 // Later, for the sensitive call:
 final token = await appCheck.getLimitedUseToken();
 if (token == null) return; // none could be had: the backend would refuse
-await Supabase.instance.client
+final redeemed = await Supabase.instance.client
     .rpc('redeem_coupon', params: {'p_code': code})
-    .setHeader('x-app-check', token);
+    .setHeader('x-app-check-limited-use', token);
 // Or an Edge Function:
-// functions.invoke('pay', headers: {'x-app-check': token}, body: ...)
+// functions.invoke('pay', headers: {'x-app-check-limited-use': token}, body: ...)
 ```
 
-In Postgres, the function the app calls uses it up with `app_check.consume()`:
+In Postgres, the function the app calls uses it up with `app_check.consume()`, and after that reports failure in its return value, never with an error:
 
 ```sql
 create function public.redeem_coupon(p_code text)
-returns void
+returns boolean
 language plpgsql
 as $$
 begin
   if not app_check.consume() then
     raise exception 'limited-use App Check token required' using errcode = '42501';
   end if;
-  -- ...
+  -- No error from here on: it would give the token back (see below).
+  update public.coupons set redeemed_by = auth.uid()
+   where code = p_code and redeemed_by is null;
+  return found;
 end;
 $$;
 ```
@@ -259,10 +262,11 @@ if (denied) return denied;
 ```
 
 - **Only where a write is allowed.** `consume()` deletes the token's row, so it works in functions called with POST: `rpc()` as is, and Edge Functions through `requireAppCheck(req, { consume: true })`, which calls `public.app_check_consume()` with POST. It does **not** work in a `select` policy on the Data API, in an `rpc()` with `get: true`, or in a function declared `stable` or `immutable`: PostgREST runs GET requests, and POST calls of such functions, in read-only transactions, where `consume()` fails with `cannot execute DELETE in a read-only transaction` (25006, HTTP 405) instead of answering, and leaves the token as it is. Leave the function you call `volatile`, the default.
-- **Once.** `consume()` returns true for an unexpired limited-use token in the request's `x-app-check` header and deletes it in the same statement, so of two concurrent calls with one token only one gets true. It returns false for anything else, a normal token included, which it leaves as it is. `verified()` and the plain `requireAppCheck(req)` refuse limited-use tokens: there, one could be replayed for as long as it lives.
+- **No error after `consume()`.** PostgREST rolls back an `rpc()` that fails, and `consume()`'s delete with it: a function that raises after `consume()` returned true leaves the token usable again, so one token buys a guess per call (`GUESS1`, `GUESS2`, …) until it expires. Return the failure instead (`false`, a status, an empty result). If the body can fail on its own (a constraint, an RLS `with check`), wrap it in `begin ... exception when others then return false; end;`, which rolls back only the body. Raising before `consume()`, or when it returns false, is fine: nothing was used up.
+- **Once.** `consume()` returns true for an unexpired limited-use token in the request's `x-app-check-limited-use` header and deletes it in the same statement, so of two concurrent calls with one token only one gets true. It returns false for anything else, a normal token included, which it leaves as it is. `verified()` and the plain `requireAppCheck(req)` refuse limited-use tokens: there, one could be replayed for as long as it lives.
 - **5 minutes.** The exchange issues it after the same attestation as a normal token, with `"limitedUse": true` ([HTTP contract](#http-contract)). Each one costs an attestation and an exchange: a Play Integrity decode from your daily quota, and two requests against the [rate limit](#rate-limit-and-the-play-integrity-quota). Ask for one per sensitive call, not per request.
 - **Refusals.** `requireAppCheck(req, { consume: true })` asks Postgres every time, never its cache, and answers `401 {"error":"limited_use_token_required"}` for a missing, normal, used, expired or unknown token. The client does not resend that request: get a new limited-use token. A 503 may come after Postgres used the token up, so get a new one before you retry.
-- It stops a used token from being replayed. A token copied before the app uses it still works once.
+- It stops a used token from being replayed, if the call does not fail after `consume()` (above). A token copied before the app uses it still works once.
 
 ### Debug provider
 
@@ -341,19 +345,19 @@ Then enforce one table or function at a time, starting with what abuse costs you
 
 ## Protected surfaces
 
-`verified()` and `consume()` find the token in `request.headers`, which exists only where the server in front of Postgres sets it. Here is what each one does, read in the source of the versions Supabase's self-hosting setup pins (PostgREST v14.18, Storage v1.98.7, Realtime v2.177.1) and, for PostgREST and Storage, checked against those images locally. On a hosted project this is not confirmed yet ([#15](../../issues/15)).
+`verified()` and `consume()` find the token in `request.headers`, which exists only where the server in front of Postgres sets it. Here is what each one does, read in the source of the versions Supabase's self-hosting setup pins (PostgREST v14.18, Storage v1.98.7, Realtime v2.177.1) and, for PostgREST and Storage, checked against those images locally. On a hosted project this is not confirmed yet ([#15](../../issues/15)). `consume()` reads the [limited-use token](#limited-use-tokens-for-sensitive-calls) from `x-app-check-limited-use`, which every surface below that passes `x-app-check` passes as well: they pass all request headers (Realtime's websocket, all `x-` ones).
 
 | Surface | Does `x-app-check` reach RLS? | Evidence | Workaround |
 | --- | --- | --- | --- |
 | Data API (`/rest/v1`), GET and HEAD | Yes, with header names lowercased, in a read-only transaction: `consume()` fails with 405 (25006) and leaves the token. | [PreQuery.hs][pgrst-set], [ApiRequest.hs][pgrst-lower], [Plan.hs][pgrst-tx]; local run | Use limited-use tokens with POST. |
 | Data API, POST, PATCH, PUT, DELETE and `rpc()` | Yes. Read-only for `rpc()` of a `stable` or `immutable` function, as for a GET. | [Plan.hs][pgrst-tx]; local run | |
 | GraphQL (`/graphql/v1`) | Yes: the gateway sends it to PostgREST as `POST /rpc/graphql`, a volatile function. | [Gateway route][gw-graphql], [`graphql_public.graphql`][pg-graphql] | |
-| Storage (`/storage/v1`), with the user's key: upload, download, list, move, copy, delete, creating signed URLs | Yes: Storage sets `request.headers` to all request headers, names lowercased, with `request.method` and `request.jwt.claims`. Its transactions are read-write, downloads included: locally, a `select` policy with `consume()` used a limited-use token up on a download. | [db.ts][st-db], [pg-connection.ts][st-json], [scope.ts][st-set]; local run | |
+| Storage (`/storage/v1`), with the user's key: upload, download, list, move, copy, delete, creating signed URLs | Yes: Storage sets `request.headers` to all request headers, names lowercased, with `request.method` and `request.jwt.claims`. Its transactions are read-write, downloads included: locally, a `select` policy with `consume()` used a limited-use token up on a download (run before the token moved to `x-app-check-limited-use`; Storage passes that header the same way). | [db.ts][st-db], [pg-connection.ts][st-json], [scope.ts][st-set]; local run | |
 | Storage public URLs, and downloads or uploads through a signed URL | No policy runs: Storage reads them as its superuser. A signed URL is checked when it is created, not when it is used. | [object/index.ts][st-routes] | Keep buckets private, and signed URLs short-lived. |
 | Realtime Broadcast and Presence over the websocket (`realtime.messages` policies) | Not from this package. Realtime keeps only the `x-` headers of the WebSocket upgrade request, not the connect params, read once when the socket connects; `SupabaseAppCheck` never sees the socket, and browsers cannot set WebSocket headers. | [endpoint.ex][rt-xheaders], [user_socket.ex][rt-connect], [authorization.ex][rt-set] | Leave `verified()` out of `realtime.messages` policies. Send through REST broadcast (next row), or an Edge Function with `requireAppCheck()`. |
 | Realtime REST broadcast (`/realtime/v1/api/broadcast`, Dart `httpSend()`) | Yes: all request headers. The Dart client sends it through the `httpClient` you gave `Supabase.initialize`. | [broadcast_single_controller.ex][rt-rest], [batch_broadcast.ex][rt-batch] | |
 | Realtime Postgres Changes | No: Realtime checks each change against the table's policies with only `role` and `request.jwt.claims` set, so a `select` policy that requires `verified()`, including the restrictive one in [RLS policies](#rls-policies), hides every insert and update from every subscriber (deletes are not checked). | [`realtime.apply_rls`][rt-cdc] | Require App Check on the writes of tables you subscribe to, not on their `select`. |
-| Edge Functions (`/functions/v1`) | No RLS: `requireAppCheck()` reads the header in the function. The gateway passes headers on and leaves CORS preflights to the function. | [Supabase docs][docs-fn-cors], [gateway route][gw-fn] | |
+| Edge Functions (`/functions/v1`) | No RLS: `requireAppCheck()` reads the header in the function (`x-app-check-limited-use` with `consume: true`). The gateway passes headers on and leaves CORS preflights to the function. | [Supabase docs][docs-fn-cors], [gateway route][gw-fn] | |
 | Auth (`/auth/v1`) | No: Auth never calls `verified()`. | | Auth's own CAPTCHA. |
 
 [pgrst-set]: https://github.com/PostgREST/postgrest/blob/v14.18/src/PostgREST/Query/PreQuery.hs#L45-L49
@@ -481,7 +485,7 @@ An IPv6 device can use any address of its /64, so the limit counts the /64. The 
 | `app_check.tokens` | Issued tokens: the sha256 of each token, `app_id`, `platform` (`android`, `ios`, `web` or `debug`), `created_at`, `expires_at`, `limited_use`. No access for `anon`, `authenticated` or `service_role`. |
 | `app_check.issue_token(app_id, platform, ttl default '1 hour', limited_use default false)` | Stores a new token and returns it, the only time it is visible. With `limited_use`, a token only `consume()` accepts. `service_role` only, for the Edge Function. |
 | `app_check.verified()` | `stable`, returns true when the request's `x-app-check` header holds a token that was issued, has not expired and is not limited-use. `anon` and `authenticated` can call it. |
-| `app_check.consume()` | `volatile`, returns true once when the request's `x-app-check` header holds an unexpired limited-use token, and deletes it in the same statement; false otherwise, leaving a normal token as it is. Fails with 25006 in a read-only transaction (GET requests, and `stable` or `immutable` functions called with POST). `anon`, `authenticated` and `service_role` can call it. |
+| `app_check.consume()` | `volatile`, returns true once when the request's `x-app-check-limited-use` header holds an unexpired limited-use token, and deletes it in the same statement; false otherwise, leaving a normal token as it is. A caller that fails after it returned true rolls the delete back. Fails with 25006 in a read-only transaction (GET requests, and `stable` or `immutable` functions called with POST). `anon`, `authenticated` and `service_role` can call it. |
 | `app_check.challenges` | Single-use challenges: the sha256 of each one and `expires_at`. No access for `anon`, `authenticated` or `service_role`. |
 | `app_check.issue_challenge()` | Stores a new challenge, valid for 5 minutes, and returns it. `service_role` only. |
 | `app_check.consume_challenge(challenge)` | True the first time for an issued, unexpired challenge, false otherwise; checking and deleting is one statement, so it works once even under concurrent calls. `service_role` only. |
@@ -511,7 +515,7 @@ The Edge Function calls the `public` wrappers with its [secret key](#secrets) ov
 - **Failures never block the app:** if attestation or the exchange fails, or takes longer than 15 seconds, the request goes out without the header and the backend decides. Refreshes then back off (30 seconds, doubling up to 32 minutes), so a device that cannot attest does not spend the Play Integrity quota. A network error before anything is attested, as on a device offline, does not double it. `401 unknown_key` deletes the App Attest key and attests a new one, once; every other failure, including `503 app_check_unavailable`, keeps the key.
 - **Rejected token:** a `401 {"error":"app_check_required"}` (what `requireAppCheck` answers) drops the token, gets a new one and sends the request again, once. If the new token is rejected too, refreshes back off as after a failure, so each request does not cost an exchange; requests rejected together count once. Only requests with a buffered body are sent again; a multipart or streamed upload gets the 401. A `503 app_check_unavailable` keeps the token and is not sent again.
 - `getToken()` returns the current token, or `null`, for your own calls to the same project.
-- `getLimitedUseToken()` attests and exchanges for a new [limited-use token](#limited-use-tokens-for-sensitive-calls) on every call and returns it, or `null`. It is never kept or sent by the client, and its failures do not hold back the normal token's refreshes. A request that already has an `x-app-check` header goes out as it is and is not sent again on a 401. Exchanges, normal and limited-use, run one at a time, as `AppAttestProvider` needs, each with its own 15 seconds: a refresh queued behind limited-use exchanges waits for them first, so a request can wait longer than 15 seconds. One that times out is no longer waited for, though its attestation may still be running when the next starts.
+- `getLimitedUseToken()` attests and exchanges for a new [limited-use token](#limited-use-tokens-for-sensitive-calls) on every call and returns it, or `null`. It is never kept or sent by the client, and its failures do not hold back the normal token's refreshes: send it in `x-app-check-limited-use`, and the client adds the normal token in `x-app-check` as for any request. A request that already has an `x-app-check` header goes out as it is and is not sent again on a 401. Exchanges, normal and limited-use, run one at a time, as `AppAttestProvider` needs, each with its own 15 seconds: a refresh queued behind limited-use exchanges waits for them first, so a request can wait longer than 15 seconds. One that times out is no longer waited for, though its attestation may still be running when the next starts.
 - **App version:** pass `appVersion:` your build number (`PackageInfo.buildNumber` if the app already uses package_info_plus) to label the [exchange metrics](#before-enforcing) on iOS, web and debug; without it they count as `unknown`. The package does not read it itself, which would take package_info_plus or more platform code. Android's comes from Google's verdict.
 
 An `AppCheckProvider` turns a challenge from the exchange endpoint into a platform attestation. `SupabaseAppCheck` calls it for you; use a provider directly only if you call the exchange endpoint yourself.

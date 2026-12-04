@@ -273,8 +273,7 @@ class TurnstileProvider implements AppCheckProvider {
 /// a refresh queued behind [getLimitedUseToken] exchanges waits for them
 /// first; one that times out after 15 seconds is no longer waited for, though
 /// its attestation may still be running. A request that already has an
-/// `x-app-check` header, such as one carrying a [getLimitedUseToken] token,
-/// goes out as it is.
+/// `x-app-check` header goes out as it is.
 class SupabaseAppCheck extends http.BaseClient {
   /// Creates the client for the Supabase project at [url], with the same
   /// [publishableKey] (or legacy anon key) given to `Supabase.initialize`.
@@ -359,9 +358,11 @@ class SupabaseAppCheck extends http.BaseClient {
   /// It is for one call to a backend that uses it up: an RPC that calls
   /// `app_check.consume()`, or an Edge Function that calls
   /// `requireAppCheck(req, { consume: true })`. Send it yourself, in the
-  /// `x-app-check` header of that call; this client leaves a header you set
-  /// as it is. Each call attests and exchanges again, so call it only for
-  /// those calls: the token is never kept, and [getToken] never returns it.
+  /// `x-app-check-limited-use` header of that call; this client adds the
+  /// normal token in `x-app-check` as usual, for the RLS policies that call
+  /// `app_check.verified()`. Each call attests and exchanges again, so call it
+  /// only for those calls: the token is never kept, and [getToken] never
+  /// returns it.
   Future<String?> getLimitedUseToken() async {
     final provider = _provider;
     if (provider == null) return null;
