@@ -181,8 +181,8 @@ const _deviceCheckErrorDomain = 'com.apple.devicecheck.error';
 
 /// An `http.Client` that adds an App Check token in the `x-app-check` header
 /// to every request for the Supabase project's origin (scheme, host and
-/// port of `url`); requests to other hosts go out unchanged. Pass it to
-/// `Supabase.initialize(httpClient: ...)`.
+/// port of `url`) and its dedicated Storage host; requests to other hosts go
+/// out unchanged. Pass it to `Supabase.initialize(httpClient: ...)`.
 ///
 /// The token is fetched on the first request, kept in memory and refreshed
 /// five minutes before it expires. Concurrent requests share one refresh.
@@ -211,6 +211,15 @@ class SupabaseAppCheck extends http.BaseClient {
 
   final Uri _url;
   final String _key;
+
+  // StorageClientOptions(useNewHostname: true) sends Storage requests to
+  // <ref>.storage.supabase.co (storage_client's _transformStorageUrl). Only
+  // for a <ref>.supabase.* url: a custom domain has no such host.
+  late final _storageHost =
+      RegExp(r'^[^.]+\.supabase\.(co|in|red)$').hasMatch(_url.host)
+      ? _url.host.replaceFirst('.supabase.', '.storage.supabase.')
+      : null;
+
   final AppCheckProvider? _provider;
 
   // The exchange calls use it directly: through send() they would wait for
@@ -250,9 +259,13 @@ class SupabaseAppCheck extends http.BaseClient {
   Future<http.StreamedResponse> send(http.BaseRequest request) async {
     final url = request.url;
     // A token sent to another host could be replayed against this project.
+    // shortcut: dart:io keeps x-app-check when it follows a redirect to
+    // another origin (it strips only auth and cookie headers), so a function
+    // that redirects off-site leaks a token valid for up to 1 h; revisit if a
+    // function must redirect off-site: follow redirects here, drop the header.
     final token =
         url.scheme == _url.scheme &&
-            url.host == _url.host &&
+            (url.host == _url.host || url.host == _storageHost) &&
             url.port == _url.port
         ? await getToken()
         : null;

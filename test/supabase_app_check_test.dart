@@ -340,6 +340,44 @@ void main() {
     });
 
     clockTest(
+      'sends the token to the project dedicated storage host',
+      () async {
+        final backend = FakeBackend();
+        final client = appCheck(backend, FakeProvider());
+        // storage_client would rewrite this custom domain to the project
+        // "mystorage": its requests must not carry our token.
+        final customDomain = SupabaseAppCheck.initialize(
+          url: 'https://mysupabase.co',
+          publishableKey: anonKey,
+          provider: FakeProvider(),
+          httpClient: backend.client,
+        );
+
+        for (final url in [
+          'https://other.storage.supabase.co/v1/object/b/a.png',
+          'https://ref.storage.supabase.in/v1/object/b/a.png',
+          'http://ref.storage.supabase.co/v1/object/b/a.png',
+          'https://ref.storage.supabase.co:8443/v1/object/b/a.png',
+        ]) {
+          await client.get(Uri.parse(url));
+        }
+        await customDomain.get(
+          Uri.parse('https://mystorage.supabase.co/v1/object/b/a.png'),
+        );
+        expect(backend.exchanges, isEmpty);
+        // Where StorageClientOptions(useNewHostname: true) sends Storage.
+        await client.get(
+          Uri.parse('https://ref.storage.supabase.co/v1/object/b/a.png'),
+        );
+
+        expect(headers(backend.appRequests), [
+          ...List.filled(5, null),
+          'token-1',
+        ]);
+      },
+    );
+
+    clockTest(
       'sends a new sb_ key as apikey only, like supabase-dart',
       () async {
         final backend = FakeBackend();
