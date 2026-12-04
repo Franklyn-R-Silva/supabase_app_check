@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# Nothing here writes to the repository; a job that ever needs to asks for it.
+permissions:
+  contents: read
+
+# A new push to a PR makes the run in progress obsolete. Runs on main are never
+# cancelled, so every merge keeps a complete result.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  flutter:
+    name: flutter
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with:
+          channel: stable
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Verify formatting
+        run: dart format --output=none --set-exit-if-changed .
+
+      # Infos fail too: a deprecation left as an info today is a compile error
+      # on the next Flutter, and pub.dev docks points for lint issues.
+      - name: Analyze
+        run: flutter analyze --fatal-infos
+
+      - name: Run tests
+        run: flutter test
+
+  sql:
+    name: sql
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The same script as locally: a throwaway postgres:17-alpine container.
+      - name: Run the SQL tests
+        run: tool/test_sql.sh
+
+  deno:
+    name: deno
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The image tool/test_deno.sh uses, not a setup action: Deno 2.1.4 is the
+      # version the Supabase Edge Runtime is based on, so CI and a local run
+      # agree on formatting and lint rules too.
+      - name: Verify formatting
+        run: docker run --rm -v "$PWD/supabase:/work:ro" -w /work denoland/deno:2.1.4 fmt --check functions
+
+      - name: Lint
+        run: docker run --rm -v "$PWD/supabase:/work:ro" -w /work denoland/deno:2.1.4 lint functions
+
+      - name: Run the Deno tests
+        run: tool/test_deno.sh
