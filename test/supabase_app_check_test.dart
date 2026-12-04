@@ -446,6 +446,45 @@ void main() {
       }
     });
 
+    clockTest('a non-JSON 504 keeps the key and the cached token', () async {
+      final backend = FakeBackend();
+      final provider = FakeProvider([
+        AppAttestAttestation('key-1', bytes),
+        AppAttestAssertion('key-1', bytes),
+        AppAttestAssertion('key-1', bytes),
+      ]);
+      final client = appCheck(backend, provider);
+      await client.get(todos); // token-1, valid for an hour
+
+      backend.exchangeAnswers.add(
+        http.Response(
+          '<html>504 Gateway Time-out</html>',
+          504,
+          headers: {'content-type': 'text/html'},
+        ),
+      );
+      now = now.add(const Duration(minutes: 56));
+      await client.get(todos); // token-1; the background refresh gets the 504
+      await pumpEventQueue();
+      now = now.add(const Duration(seconds: 29));
+      await client.get(todos); // backing off: token-1, no new exchange
+      expect(backend.exchanges, hasLength(2));
+
+      now = now.add(const Duration(seconds: 1));
+      await client.get(todos); // token-1; this refresh succeeds
+      await pumpEventQueue();
+      await client.get(todos);
+
+      expect(provider.deletes, 0);
+      expect(headers(backend.appRequests), [
+        'token-1',
+        'token-1',
+        'token-1',
+        'token-1',
+        'token-2',
+      ]);
+    });
+
     clockTest('unknown_key: deletes the key and attests a new one', () async {
       final backend = FakeBackend()..exchangeAnswers.add(unknownKey);
       final provider = FakeProvider([
