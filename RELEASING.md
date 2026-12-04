@@ -21,19 +21,22 @@ so the first version goes up by hand.
 
 2. **Publish the first version by hand.** In one commit, set `version: 0.1.0`
    in `pubspec.yaml` and rename `## Unreleased` in `CHANGELOG.md` to
-   `## 0.1.0`. Merge it, then from a clean checkout of `main`:
+   `## 0.1.0`. Merge it, then from a clean checkout of `main` at that merge
+   commit, note its sha before you publish:
 
    ```sh
+   git switch main && git pull
+   git rev-parse HEAD              # the commit you publish: note it
    flutter pub publish --dry-run   # expect "Package has 0 warnings."
    flutter pub publish
    ```
 
 3. **Tag it.** The README sends users to the `vX.Y.Z` tag for the SQL file and
-   the Edge Function that match their version, so 0.1.0 needs its tag:
+   the Edge Function that match their version, so 0.1.0 needs its tag, on
+   the commit you published, not on whatever `main` is by then:
 
    ```sh
-   git switch main && git pull
-   git tag v0.1.0
+   git tag v0.1.0 <sha from step 2>
    git push origin v0.1.0
    ```
 
