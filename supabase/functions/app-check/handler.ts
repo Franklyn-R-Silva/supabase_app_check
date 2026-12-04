@@ -1,0 +1,296 @@
+// The app-check Edge Function: hands out single-use challenges and exchanges a
+// Play Integrity token or an App Attest attestation/assertion bound to one for
+// an App Check token. The HTTP contract is in the README ("Exchange Edge
+// Function"). The database is reached through the service_role-only public
+// wrappers in supabase/app_check.sql, over PostgREST rpc.
+import {
+  decodeIntegrityToken,
+  DEVICE_VERDICTS,
+  type DeviceVerdict,
+  PlayIntegrityError,
+  type ServiceAccount,
+  verifyVerdict,
+} from "../_shared/play_integrity.ts";
+import {
+  AppAttestError,
+  verifyAssertion,
+  verifyAttestation,
+} from "../_shared/app_attest.ts";
+
+/** Lifetime of an App Check token, passed to app_check_issue_token. */
+const TOKEN_TTL_SECONDS = 3600;
+/** How long to wait for the database before answering 503. */
+const RPC_TIMEOUT_MS = 5_000;
+
+export interface Deps {
+  /** Reads a secret. Defaults to `Deno.env.get`. */
+  env?: (name: string) => string | undefined;
+  /** For PostgREST and Google. Defaults to the global `fetch`. */
+  fetch?: typeof globalThis.fetch;
+  /** Defaults to the current time. */
+  now?: Date;
+}
+
+/** The client's fault: 400 for a malformed request, 401 for an untrusted one. */
+class Refusal extends Error {
+  constructor(readonly status: 400 | 401, readonly reason: string) {
+    super(reason);
+  }
+}
+
+const json = (status: number, body: unknown) => Response.json(body, { status });
+
+const utf8 = (s: string) => new TextEncoder().encode(s);
+const hex = (bytes: Uint8Array) =>
+  Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+// bytea in PostgREST's JSON, both ways: "\x" and lowercase hex.
+const bytea = (bytes: Uint8Array) => `\\x${hex(bytes)}`;
+
+function fromBytea(value: unknown): Uint8Array {
+  if (typeof value !== "string" || !/^\\x(?:[0-9a-f]{2})*$/.test(value)) {
+    throw new Error(`unexpected bytea from PostgREST: ${value}`);
+  }
+  return Uint8Array.from(
+    value.slice(2).match(/../g) ?? [],
+    (h) => parseInt(h, 16),
+  );
+}
+
+export async function handle(
+  req: Request,
+  {
+    env = (name) => Deno.env.get(name),
+    fetch = globalThis.fetch,
+    now = new Date(),
+  }: Deps = {},
+): Promise<Response> {
+  const route = new URL(req.url).pathname.split("/").pop();
+  if (route !== "challenge" && route !== "exchange") {
+    return json(404, { error: "not_found" });
+  }
+  if (req.method !== "POST") return json(405, { error: "method_not_allowed" });
+
+  try {
+    if (route === "challenge") {
+      const challenge = await rpc(env, fetch, "app_check_issue_challenge", {});
+      return json(200, { challenge });
+    }
+    return await exchange(req, env, fetch, now);
+  } catch (error) {
+    const refusal =
+      error instanceof PlayIntegrityError || error instanceof AppAttestError
+        ? new Refusal(401, error.reason)
+        : error;
+    if (refusal instanceof Refusal) {
+      console.warn(`app-check: ${refusal.status} ${refusal.reason}`);
+      return json(refusal.status, { error: refusal.reason });
+    }
+    // Misconfiguration, Google or the database: never the device's fault.
+    // Same answer as requireAppCheck(): keep your state and retry later.
+    console.error("app-check:", error);
+    return json(503, { error: "app_check_unavailable" });
+  }
+}
+
+async function exchange(
+  req: Request,
+  env: (name: string) => string | undefined,
+  fetch: typeof globalThis.fetch,
+  now: Date,
+): Promise<Response> {
+  const body = await req.json().catch(() => undefined);
+  const field = (name: string): string | undefined => {
+    const value = body?.[name];
+    return typeof value === "string" && value !== "" ? value : undefined;
+  };
+  const base64 = (name: string): Uint8Array | undefined => {
+    const value = field(name);
+    try {
+      return value === undefined
+        ? undefined
+        : Uint8Array.from(atob(value), (c) => c.charCodeAt(0));
+    } catch {
+      throw new Refusal(400, "bad_request");
+    }
+  };
+  const challenge = field("challenge");
+  if (!challenge) throw new Refusal(400, "bad_request");
+
+  // Checked first and consumed once, before Google or Apple is asked.
+  const consume = async () => {
+    const ok = await rpc(env, fetch, "app_check_consume_challenge", {
+      p_challenge: challenge,
+    });
+    if (ok !== true) throw new Refusal(401, "bad_challenge");
+  };
+  const issue = async (appId: string, platform: "android" | "ios") => {
+    const token = await rpc(env, fetch, "app_check_issue_token", {
+      p_app_id: appId,
+      p_platform: platform,
+      p_ttl: `${TOKEN_TTL_SECONDS} seconds`,
+    });
+    // From the request's start, so a little before the database's own expiry.
+    const expiresAt = new Date(now.getTime() + TOKEN_TTL_SECONDS * 1000);
+    return json(200, { token, expiresAt: expiresAt.toISOString() });
+  };
+
+  switch (field("platform")) {
+    case "android": {
+      const integrityToken = field("integrityToken");
+      if (!integrityToken) throw new Refusal(400, "bad_request");
+      const config = androidConfig(env);
+      await consume();
+      const requestHash = hex(
+        new Uint8Array(
+          await crypto.subtle.digest("SHA-256", utf8(challenge)),
+        ),
+      );
+      const payload = await decodeIntegrityToken({
+        integrityToken,
+        packageName: config.packageName,
+        serviceAccount: config.serviceAccount,
+        fetch,
+      });
+      verifyVerdict({ ...config, payload, requestHash, now });
+      return await issue(config.packageName, "android");
+    }
+
+    case "ios": {
+      const keyId = base64("keyId");
+      const attestation = base64("attestation");
+      const assertion = base64("assertion");
+      // A key id and exactly one of attestation (new key) or assertion.
+      if (!keyId || !attestation === !assertion) {
+        throw new Refusal(400, "bad_request");
+      }
+      const appId = secret(env, "APP_ATTEST_APP_ID");
+      const environment = env("APP_ATTEST_ENVIRONMENT") || "production";
+      if (environment !== "production" && environment !== "development") {
+        throw new Error(
+          "APP_ATTEST_ENVIRONMENT must be production or development",
+        );
+      }
+      await consume();
+      const p_key_id = bytea(keyId);
+
+      if (attestation) {
+        const { publicKey } = verifyAttestation({
+          attestationObject: attestation,
+          keyId,
+          challenge: utf8(challenge),
+          appId,
+          production: environment === "production",
+          now,
+        });
+        // false when the key is already stored: it keeps its counter.
+        await rpc(env, fetch, "app_check_store_app_attest_key", {
+          p_key_id,
+          p_app_id: appId,
+          p_public_key: bytea(publicKey),
+        });
+      } else {
+        const [key] = await rpc(env, fetch, "app_check_app_attest_key", {
+          p_key_id,
+        }) as { public_key: unknown; counter: number }[];
+        if (!key) throw new Refusal(401, "unknown_key");
+        const { counter } = verifyAssertion({
+          assertion: assertion!,
+          clientData: utf8(challenge),
+          publicKey: fromBytea(key.public_key),
+          previousCounter: key.counter,
+          appId,
+        });
+        // Only moves forward: a concurrent assertion with this counter got it.
+        const moved = await rpc(
+          env,
+          fetch,
+          "app_check_update_app_attest_counter",
+          { p_key_id, p_counter: counter },
+        );
+        if (moved !== true) throw new Refusal(401, "counter_replay");
+      }
+      return await issue(appId, "ios");
+    }
+
+    default:
+      throw new Refusal(400, "bad_request");
+  }
+}
+
+function secret(
+  env: (name: string) => string | undefined,
+  name: string,
+): string {
+  const value = env(name);
+  if (!value) throw new Error(`missing secret ${name}`);
+  return value;
+}
+
+function androidConfig(env: (name: string) => string | undefined) {
+  const packageName = secret(env, "PLAY_INTEGRITY_PACKAGE_NAME");
+  const certificateSha256Digest = secret(
+    env,
+    "PLAY_INTEGRITY_CERTIFICATE_DIGEST",
+  );
+  // Play Console shows the digest in hex; Google's verdict has base64url.
+  if (!/^[A-Za-z0-9_-]{43}$/.test(certificateSha256Digest)) {
+    throw new Error(
+      "PLAY_INTEGRITY_CERTIFICATE_DIGEST must be the certificate's SHA-256 in base64url without padding (43 characters), not hex",
+    );
+  }
+  const requiredDeviceVerdict = (env("PLAY_INTEGRITY_DEVICE_VERDICT") ||
+    "MEETS_DEVICE_INTEGRITY") as DeviceVerdict;
+  if (!DEVICE_VERDICTS.includes(requiredDeviceVerdict)) {
+    throw new Error(
+      `PLAY_INTEGRITY_DEVICE_VERDICT must be one of ${DEVICE_VERDICTS}`,
+    );
+  }
+  let serviceAccount: Partial<ServiceAccount> | undefined;
+  try {
+    serviceAccount = JSON.parse(secret(env, "PLAY_INTEGRITY_SERVICE_ACCOUNT"));
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    // Not logged: JSON.parse's message quotes the secret.
+  }
+  if (
+    typeof serviceAccount?.client_email !== "string" ||
+    typeof serviceAccount.private_key !== "string"
+  ) {
+    throw new Error(
+      "PLAY_INTEGRITY_SERVICE_ACCOUNT must be the service account's JSON key",
+    );
+  }
+  return {
+    packageName,
+    certificateSha256Digest,
+    requiredDeviceVerdict,
+    serviceAccount: serviceAccount as ServiceAccount,
+  };
+}
+
+/** Calls a public.app_check_* wrapper with the service role key. */
+async function rpc(
+  env: (name: string) => string | undefined,
+  fetch: typeof globalThis.fetch,
+  fn: string,
+  args: Record<string, unknown>,
+): Promise<unknown> {
+  const url = secret(env, "SUPABASE_URL");
+  const key = secret(env, "SUPABASE_SERVICE_ROLE_KEY");
+  const response = await fetch(`${url}/rest/v1/rpc/${fn}`, {
+    method: "POST",
+    headers: {
+      apikey: key,
+      authorization: `Bearer ${key}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify(args),
+    signal: AbortSignal.timeout(RPC_TIMEOUT_MS),
+  });
+  if (!response.ok) {
+    throw new Error(
+      `rpc ${fn} failed: HTTP ${response.status}: ${await response.text()}`,
+    );
+  }
+  return await response.json();
+}

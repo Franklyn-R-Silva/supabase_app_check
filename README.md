@@ -17,11 +17,15 @@ Run [`supabase/app_check.sql`](supabase/app_check.sql) in the SQL editor or as a
 | `app_check.challenges` | Single-use challenges: the sha256 of each one and `expires_at`. No access for `anon`, `authenticated` or `service_role`. |
 | `app_check.issue_challenge()` | Stores a new challenge, valid for 5 minutes, and returns it. `service_role` only. |
 | `app_check.consume_challenge(challenge)` | True the first time for an issued, unexpired challenge, false otherwise; checking and deleting is one statement, so it works once even under concurrent calls. `service_role` only. |
-| `public.app_check_issue_token(p_app_id, p_platform, p_ttl)`, `public.app_check_issue_challenge()`, `public.app_check_consume_challenge(p_challenge)` | Thin wrappers over `issue_token`, `issue_challenge` and `consume_challenge`, for the Edge Function. `service_role` only. |
+| `app_check.app_attest_keys` | App Attest keys: the raw key id, `app_id`, the public key, the last accepted assertion `counter` and `created_at`. No access for `anon`, `authenticated` or `service_role`. |
+| `app_check.store_app_attest_key(key_id, app_id, public_key)` | Stores an attested key with counter 0. A key that is already stored is left as it is (returns false), so its counter never goes back. `service_role` only. |
+| `app_check.app_attest_key(key_id)` | The stored `public_key` and `counter`, or no row. `service_role` only. |
+| `app_check.update_app_attest_counter(key_id, counter)` | Sets the counter only if it is higher than the stored one, in one statement: of two concurrent assertions with the same counter, one gets true. `service_role` only. |
+| `public.app_check_issue_token(p_app_id, p_platform, p_ttl)`, `public.app_check_issue_challenge()`, `public.app_check_consume_challenge(p_challenge)`, `public.app_check_store_app_attest_key(p_key_id, p_app_id, p_public_key)`, `public.app_check_app_attest_key(p_key_id)`, `public.app_check_update_app_attest_counter(p_key_id, p_counter)` | Thin wrappers over the functions above, for the Edge Function. `service_role` only. |
 | `public.app_check_verified()` | `verified()` over the Data API, for [`requireAppCheck()`](#require-app-check-in-your-edge-functions). Same grants as `verified()`: it only says whether the token the caller sent is valid. |
 | `app-check-delete-expired` | An hourly pg_cron job that deletes expired tokens and challenges, scheduled only where pg_cron is enabled. |
 
-The Edge Function calls the `public` wrappers with the service role key through supabase-js, so the `app_check` schema stays out of the Data API and there is no extra setup step:
+The [exchange Edge Function](#exchange-edge-function) calls the `public` wrappers with the service role key over PostgREST rpc (`POST /rest/v1/rpc/<name>`, which is also what supabase-js `rpc()` sends), so the `app_check` schema stays out of the Data API and there is no extra setup step:
 
 ```ts
 const { data: token, error } = await supabase.rpc("app_check_issue_token", {
@@ -45,7 +49,7 @@ create policy "orders need app check" on public.orders
   using ((select app_check.verified()) and user_id = (select auth.uid()));
 ```
 
-Revoke tokens with a delete, for example `delete from app_check.tokens where app_id = 'com.example.app';`.
+Revoke tokens with a delete, for example `delete from app_check.tokens where app_id = 'com.example.app';`. Deleting a row of `app_check.app_attest_keys` makes that device attest a new key.
 
 Tests: `tool/test_sql.sh` runs [`supabase/test/app_check_test.sql`](supabase/test/app_check_test.sql) on a throwaway `postgres:17-alpine` container (needs Docker).
 
@@ -87,6 +91,53 @@ Valid tokens are cached in each function instance for 60 seconds (by the token's
 Byte inputs are raw `Uint8Array`s: decode base64 first. A failed check throws `AppAttestError` with a short `reason` such as `nonce_mismatch` or `counter_replay`. The functions do not issue or consume challenges.
 
 Tests: `tool/test_deno.sh` runs `deno test` on the `supabase/functions` folder in a throwaway `denoland/deno:2.1.4` container, the Deno version the Supabase Edge Runtime is based on (needs Docker and network access for the pinned `npm:`/`jsr:` imports).
+
+## Exchange Edge Function
+
+[`supabase/functions/app-check`](supabase/functions/app-check) hands out challenges and exchanges an attestation bound to one for an App Check token. It verifies with the two modules above and Google's `decodeIntegrityToken`, and calls the `public` wrappers from [Database](#database) with the service role key.
+
+Deploy: copy `supabase/functions/app-check` and `supabase/functions/_shared` into your project's `supabase/functions`, run `supabase/app_check.sql`, set the secrets below with `supabase secrets set NAME=value`, then `supabase functions deploy app-check`.
+
+`SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` are set in every Edge Function already. Set the secrets of the platforms you ship:
+
+| Secret | Platform | Value |
+| --- | --- | --- |
+| `PLAY_INTEGRITY_PACKAGE_NAME` | Android | The package name, `com.example.app`. Also the `app_id` of the tokens. |
+| `PLAY_INTEGRITY_CERTIFICATE_DIGEST` | Android | SHA-256 of the app signing certificate, base64url without padding (43 characters), as Google writes it in the verdict. Play Console shows it in hex (App integrity > App signing); convert it with `echo -n 'FA:C6:17:...' \| tr -d : \| xxd -r -p \| base64 \| tr '+/' '-_' \| tr -d =`. |
+| `PLAY_INTEGRITY_SERVICE_ACCOUNT` | Android | The JSON key of a service account of the Google Cloud project linked to the app in Play Console. |
+| `PLAY_INTEGRITY_DEVICE_VERDICT` | Android, optional | The weakest device label accepted: `MEETS_BASIC_INTEGRITY`, `MEETS_DEVICE_INTEGRITY` (default) or `MEETS_STRONG_INTEGRITY`. |
+| `APP_ATTEST_APP_ID` | iOS | `TEAMID.bundle.id`. Also the `app_id` of the tokens and keys. |
+| `APP_ATTEST_ENVIRONMENT` | iOS, optional | `production` (default; TestFlight and the App Store) or `development` (Xcode builds without the production entitlement). |
+
+A missing or malformed secret is a 503, and the function's log names the secret.
+
+### HTTP contract
+
+Both routes are `POST` to `https://<project-ref>.supabase.co/functions/v1/app-check/<route>` with JSON bodies and responses. Call them like any Edge Function, with the anon key in `Authorization: Bearer`. With the new publishable keys, which the gateway's JWT check does not accept, deploy with `--no-verify-jwt`: the routes need no signed-in user.
+
+**`challenge`**, no body: `200 {"challenge": "<43 characters of base64url>"}`. It is valid for 5 minutes and for one exchange. The app attests the challenge string's UTF-8 bytes, never its base64-decoded value.
+
+**`exchange`**, one of:
+
+| Platform | Body | The app made it with |
+| --- | --- | --- |
+| Android | `{"platform": "android", "challenge": "...", "integrityToken": "..."}` | `requestHash` = lowercase hex SHA-256 of the challenge bytes. |
+| iOS, new key | `{"platform": "ios", "challenge": "...", "keyId": "...", "attestation": "..."}` | `attestKey` with `clientDataHash` = SHA-256 of the challenge bytes. |
+| iOS, attested key | `{"platform": "ios", "challenge": "...", "keyId": "...", "assertion": "..."}` | `generateAssertion` over the challenge bytes as `clientData`. |
+
+`keyId`, `attestation` and `assertion` are standard base64 (`+` and `/`, not base64url); `keyId` is the string `generateKey` returns. These are the `PlayIntegrityToken`, `AppAttestAttestation` and `AppAttestAssertion` of the [Flutter providers](#flutter-providers), with the bytes base64-encoded.
+
+| Status | Body | When |
+| --- | --- | --- |
+| 200 | `{"token": "...", "expiresAt": "2026-12-04T13:00:00.000Z"}` | Verified. Send `token` in the `x-app-check` header until `expiresAt`, an hour later. |
+| 400 | `{"error": "bad_request"}` | Not JSON, a missing or empty field, an unknown `platform`, invalid base64, or an iOS body without exactly one of `attestation` and `assertion`. The challenge is not used. |
+| 401 | `{"error": "<reason>"}` | Not trusted, and the challenge is used up. `bad_challenge`: unknown, expired or already used. `unknown_key`: an assertion with a key this backend never stored; attest a new key (`AppAttestProvider.deleteKey()`). `counter_replay`: an assertion counter that is not higher than the stored one. Otherwise the verifier's `reason`: Play Integrity (`bad_token`, `request_hash_mismatch`, `device_not_trusted`, ...) or App Attest (`nonce_mismatch`, `bad_signature`, ...). |
+| 404, 405 | `{"error": "not_found"}`, `{"error": "method_not_allowed"}` | Another path; a method other than `POST`. |
+| 503 | `{"error": "app_check_unavailable"}` | A missing secret, or Google (credentials, quota, outage) or the database failed or took over 5 seconds. Not the device's fault: retry later with a new challenge, and keep the App Attest key. The same answer as `requireAppCheck()`. |
+
+The challenge is consumed before Google or Apple data is checked, and only once. On iOS, the first exchange with a key stores its public key, counter 0 and the app id in `app_check.app_attest_keys`. Later exchanges verify the assertion with that key and then move the counter forward with a conditional update, so of two concurrent assertions with the same counter only one gets a token. Attesting a key that is already stored also gets a token, and the key keeps its counter.
+
+Tests: `tool/test_deno.sh` runs the handler against a fake PostgREST and Google, with real App Attest attestations.
 
 ## Flutter providers
 

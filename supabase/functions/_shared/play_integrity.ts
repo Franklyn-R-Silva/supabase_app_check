@@ -9,7 +9,7 @@ const SCOPE = "https://www.googleapis.com/auth/playintegrity";
 /** How old `requestDetails.timestampMillis` may be. */
 const MAX_TOKEN_AGE_MS = 5 * 60_000;
 /** Weakest to strongest. */
-const DEVICE_VERDICTS = [
+export const DEVICE_VERDICTS = [
   "MEETS_BASIC_INTEGRITY",
   "MEETS_DEVICE_INTEGRITY",
   "MEETS_STRONG_INTEGRITY",
