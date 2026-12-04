@@ -1,7 +1,14 @@
+import 'dart:async';
 import 'dart:convert';
 
+import 'package:clock/clock.dart';
+import 'package:fake_async/fake_async.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:http_parser/http_parser.dart';
 import 'package:supabase_app_check/supabase_app_check.dart';
 
 const channel = MethodChannel('supabase_app_check');
@@ -286,4 +293,527 @@ void main() {
       expect(methods, ['deleteKeyId']);
     });
   });
+
+  group('SupabaseAppCheck', () {
+    setUp(() => now = DateTime.utc(2026, 12, 4, 12));
+
+    clockTest('adds the token to every request, exchanged once', () async {
+      final backend = FakeBackend();
+      final provider = FakeProvider();
+      final client = appCheck(backend, provider);
+
+      await client.get(todos);
+      await client.post(sendEmail, body: '{}');
+
+      expect(provider.challenges, ['challenge-1']);
+      expect(jsonDecode(backend.exchanges.single.body), {
+        'challenge': 'challenge-1',
+        'platform': 'android',
+        'integrityToken': 'integrity',
+      });
+      for (final call in [...backend.challenges, ...backend.exchanges]) {
+        expect(call.method, 'POST');
+        expect(call.headers, containsPair('apikey', anonKey));
+        expect(call.headers, containsPair('Authorization', 'Bearer $anonKey'));
+        // Not sent through the wrapper, which would wait for this refresh.
+        expect(call.headers, isNot(contains('x-app-check')));
+      }
+      expect(headers(backend.appRequests), ['token-1', 'token-1']);
+    });
+
+    clockTest(
+      'sends a new sb_ key as apikey only, like supabase-dart',
+      () async {
+        final backend = FakeBackend();
+
+        await appCheck(
+          backend,
+          FakeProvider(),
+          key: 'sb_publishable_x',
+        ).get(todos);
+
+        final challengeCall = backend.challenges.single;
+        expect(
+          challengeCall.headers,
+          containsPair('apikey', 'sb_publishable_x'),
+        );
+        expect(challengeCall.headers, isNot(contains('Authorization')));
+      },
+    );
+
+    clockTest('concurrent requests share one refresh', () async {
+      final backend = FakeBackend();
+      final client = appCheck(backend, FakeProvider());
+
+      await Future.wait([
+        client.get(todos),
+        client.get(todos),
+        client.get(todos),
+      ]);
+
+      expect(backend.challenges, hasLength(1));
+      expect(backend.exchanges, hasLength(1));
+      expect(headers(backend.appRequests), ['token-1', 'token-1', 'token-1']);
+    });
+
+    clockTest('refreshes 5 minutes ahead of expiry without waiting', () async {
+      final backend = FakeBackend();
+      final client = appCheck(backend, FakeProvider());
+      await client.get(todos); // token-1, valid for an hour
+
+      now = now.add(const Duration(minutes: 54, seconds: 59));
+      await client.get(todos);
+      expect(backend.exchanges, hasLength(1));
+
+      now = now.add(const Duration(seconds: 2));
+      await client.get(todos); // still token-1; the refresh runs meanwhile
+      await pumpEventQueue();
+      expect(backend.exchanges, hasLength(2));
+      await client.get(todos);
+
+      now = now.add(const Duration(hours: 2)); // token-2 expired: wait
+      await client.get(todos);
+
+      expect(headers(backend.appRequests), [
+        'token-1',
+        'token-1',
+        'token-1',
+        'token-2',
+        'token-3',
+      ]);
+    });
+
+    clockTest('measures the token lifetime on the server clock', () async {
+      // The device clock is two hours ahead of the server's.
+      final serverNow = now.subtract(const Duration(hours: 2));
+      final backend = FakeBackend()
+        ..exchangeAnswers.add(
+          jsonResponse(
+            {
+              'token': 'token-1',
+              'expiresAt': serverNow
+                  .add(const Duration(hours: 1))
+                  .toIso8601String(),
+            },
+            headers: {'date': formatHttpDate(serverNow)},
+          ),
+        );
+      final client = appCheck(backend, FakeProvider());
+
+      await client.get(todos);
+      now = now.add(const Duration(minutes: 50));
+      await client.get(todos);
+
+      expect(backend.exchanges, hasLength(1));
+      expect(headers(backend.appRequests), ['token-1', 'token-1']);
+    });
+
+    clockTest('a failed attestation sends no header and backs off', () async {
+      final backend = FakeBackend();
+      final provider = FakeProvider([platformError('-2'), platformError('-2')]);
+      final client = appCheck(backend, provider);
+
+      await client.get(todos); // fails: next try in 30 s
+      now = now.add(const Duration(seconds: 29));
+      await client.get(todos);
+      expect(provider.challenges, hasLength(1));
+      now = now.add(const Duration(seconds: 1));
+      await client.get(todos); // fails again: next try in 60 s
+      now = now.add(const Duration(seconds: 59));
+      await client.get(todos);
+      expect(provider.challenges, hasLength(2));
+      now = now.add(const Duration(seconds: 1));
+      await client.get(todos);
+
+      expect(headers(backend.appRequests), [null, null, null, null, 'token-1']);
+    });
+
+    clockTest('app_check_unavailable or another 401 keeps the key', () async {
+      for (final answer in [
+        jsonResponse({'error': 'app_check_unavailable'}, status: 503),
+        jsonResponse({'error': 'counter_replay'}, status: 401),
+      ]) {
+        final backend = FakeBackend()..exchangeAnswers.add(answer);
+        final provider = FakeProvider([AppAttestAssertion('key-1', bytes)]);
+        final client = appCheck(backend, provider);
+
+        await client.get(todos);
+        await client.get(todos); // backing off: no new exchange
+
+        expect(provider.deletes, 0);
+        expect(backend.exchanges, hasLength(1));
+        expect(headers(backend.appRequests), [null, null]);
+      }
+    });
+
+    clockTest('a non-JSON 504 keeps the key and the cached token', () async {
+      final backend = FakeBackend();
+      final provider = FakeProvider([
+        AppAttestAttestation('key-1', bytes),
+        AppAttestAssertion('key-1', bytes),
+        AppAttestAssertion('key-1', bytes),
+      ]);
+      final client = appCheck(backend, provider);
+      await client.get(todos); // token-1, valid for an hour
+
+      backend.exchangeAnswers.add(
+        http.Response(
+          '<html>504 Gateway Time-out</html>',
+          504,
+          headers: {'content-type': 'text/html'},
+        ),
+      );
+      now = now.add(const Duration(minutes: 56));
+      await client.get(todos); // token-1; the background refresh gets the 504
+      await pumpEventQueue();
+      now = now.add(const Duration(seconds: 29));
+      await client.get(todos); // backing off: token-1, no new exchange
+      expect(backend.exchanges, hasLength(2));
+
+      now = now.add(const Duration(seconds: 1));
+      await client.get(todos); // token-1; this refresh succeeds
+      await pumpEventQueue();
+      await client.get(todos);
+
+      expect(provider.deletes, 0);
+      expect(headers(backend.appRequests), [
+        'token-1',
+        'token-1',
+        'token-1',
+        'token-1',
+        'token-2',
+      ]);
+    });
+
+    clockTest('unknown_key: deletes the key and attests a new one', () async {
+      final backend = FakeBackend()..exchangeAnswers.add(unknownKey);
+      final provider = FakeProvider([
+        AppAttestAssertion('old-key', plusSlash),
+        AppAttestAttestation('new-key', plusSlash),
+      ]);
+
+      await appCheck(backend, provider).get(todos);
+
+      expect(provider.deletes, 1);
+      expect(provider.challenges, ['challenge-1', 'challenge-2']);
+      expect(
+        [for (final call in backend.exchanges) jsonDecode(call.body)],
+        [
+          {
+            'challenge': 'challenge-1',
+            'platform': 'ios',
+            'keyId': 'old-key',
+            'assertion': '+/8=',
+          },
+          {
+            'challenge': 'challenge-2',
+            'platform': 'ios',
+            'keyId': 'new-key',
+            'attestation': '+/8=',
+          },
+        ],
+      );
+      expect(headers(backend.appRequests), ['token-1']);
+    });
+
+    clockTest('unknown_key for the new key too: gives up, no loop', () async {
+      final backend = FakeBackend()
+        ..exchangeAnswers.addAll([unknownKey, unknownKey]);
+      final provider = FakeProvider([
+        AppAttestAssertion('old-key', bytes),
+        AppAttestAttestation('new-key', bytes),
+      ]);
+
+      await appCheck(backend, provider).get(todos);
+
+      expect(provider.deletes, 1);
+      expect(backend.exchanges, hasLength(2));
+      expect(headers(backend.appRequests), [null]);
+    });
+
+    clockTest('app_check_required: refreshes and resends once', () async {
+      final backend = FakeBackend();
+      var calls = 0;
+      backend.app = (_) => calls++ == 0
+          ? jsonResponse({'error': 'app_check_required'}, status: 401)
+          : jsonResponse({'sent': true});
+      final client = appCheck(backend, FakeProvider());
+
+      final response = await client.post(
+        sendEmail,
+        headers: {'content-type': 'application/json'},
+        body: '{"to":"a@example.com"}',
+      );
+
+      expect(response.statusCode, 200);
+      expect(backend.exchanges, hasLength(2));
+      final [first, resent] = backend.appRequests;
+      expect(headers([first, resent]), ['token-1', 'token-2']);
+      expect(resent.method, 'POST');
+      expect(resent.url, sendEmail);
+      expect(resent.body, '{"to":"a@example.com"}');
+      expect(resent.headers['content-type'], first.headers['content-type']);
+    });
+
+    clockTest('resends at most once, and only on app_check_required', () async {
+      final backend = FakeBackend()
+        ..app = (_) =>
+            jsonResponse({'error': 'app_check_required'}, status: 401);
+      final client = appCheck(backend, FakeProvider());
+
+      final rejected = await client.post(sendEmail, body: '{}');
+      expect(rejected.statusCode, 401);
+      expect(jsonDecode(rejected.body), {'error': 'app_check_required'});
+      expect(backend.appRequests, hasLength(2));
+
+      backend.app = (_) =>
+          jsonResponse({'message': 'JWT expired'}, status: 401);
+      final other = await client.get(todos);
+      expect(other.statusCode, 401);
+      expect(other.body, '{"message":"JWT expired"}');
+
+      // requireAppCheck could not check the token: keep it, do not resend.
+      backend.app = (_) =>
+          jsonResponse({'error': 'app_check_unavailable'}, status: 503);
+      final unavailable = await client.get(todos);
+      expect(unavailable.statusCode, 503);
+      await client.get(todos);
+
+      expect(headers(backend.appRequests), [
+        'token-1',
+        'token-2',
+        'token-2',
+        'token-2',
+        'token-2',
+      ]);
+      expect(backend.exchanges, hasLength(2));
+    });
+
+    clockTest('does not resend an upload, whose body is a stream', () async {
+      final backend = FakeBackend()
+        ..app = (_) =>
+            jsonResponse({'error': 'app_check_required'}, status: 401);
+      final upload = http.MultipartRequest(
+        'POST',
+        Uri.parse('$projectUrl/storage/v1/object/bucket/file.txt'),
+      )..fields['name'] = 'file.txt';
+
+      final response = await appCheck(backend, FakeProvider()).send(upload);
+
+      expect(response.statusCode, 401);
+      expect(backend.appRequests, hasLength(1));
+      expect(backend.exchanges, hasLength(1));
+    });
+
+    test('a hung attestation gives up after 15 s; the request still goes', () {
+      fakeAsync((async) {
+        final backend = FakeBackend();
+        http.Response? response;
+        unawaited(
+          appCheck(
+            backend,
+            HungProvider(),
+          ).get(todos).then((r) => response = r),
+        );
+
+        async.elapse(const Duration(seconds: 14));
+        expect(response, isNull);
+        async.elapse(const Duration(seconds: 1));
+
+        expect(response?.statusCode, 200);
+        expect(headers(backend.appRequests), [null]);
+      });
+    });
+
+    group('picks the provider for the platform', () {
+      tearDown(() => debugDefaultTargetPlatformOverride = null);
+
+      test('Android needs the cloud project number', () {
+        debugDefaultTargetPlatformOverride = TargetPlatform.android;
+
+        expect(
+          () => SupabaseAppCheck.initialize(
+            url: projectUrl,
+            publishableKey: anonKey,
+          ),
+          throwsArgumentError,
+        );
+      });
+
+      clockTest('Android: Play Integrity', () async {
+        debugDefaultTargetPlatformOverride = TargetPlatform.android;
+        mockPlatform(
+          (call) => call.method == 'requestIntegrityToken' ? 'integrity' : null,
+        );
+        final backend = FakeBackend();
+
+        await SupabaseAppCheck.initialize(
+          url: projectUrl,
+          publishableKey: anonKey,
+          cloudProjectNumber: 1,
+          httpClient: backend.client,
+        ).get(todos);
+
+        expect(methods, ['prepareIntegrityToken', 'requestIntegrityToken']);
+        expect(headers(backend.appRequests), ['token-1']);
+      });
+
+      clockTest('iOS: App Attest', () async {
+        debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+        mockPlatform(
+          (call) => switch (call.method) {
+            'generateKey' => 'key-1',
+            'attestKey' => bytes,
+            _ => null,
+          },
+        );
+        final backend = FakeBackend();
+
+        await SupabaseAppCheck.initialize(
+          url: projectUrl,
+          publishableKey: anonKey,
+          httpClient: backend.client,
+        ).get(todos);
+
+        expect(methods, [
+          'readKeyId',
+          'generateKey',
+          'attestKey',
+          'writeKeyId',
+        ]);
+        expect(headers(backend.appRequests), ['token-1']);
+      });
+
+      clockTest('other platforms: no exchange, no header', () async {
+        debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+        final backend = FakeBackend();
+
+        await SupabaseAppCheck.initialize(
+          url: projectUrl,
+          publishableKey: anonKey,
+          httpClient: backend.client,
+        ).get(todos);
+
+        expect(backend.requests, hasLength(1));
+        expect(headers(backend.requests), [null]);
+      });
+    });
+  });
+}
+
+const projectUrl = 'https://ref.supabase.co';
+const anonKey = 'anon-key';
+final todos = Uri.parse('$projectUrl/rest/v1/todos');
+final sendEmail = Uri.parse('$projectUrl/functions/v1/send-email');
+
+// Standard base64 "+/8=", base64url "-_8=".
+final plusSlash = Uint8List.fromList([0xfb, 0xff]);
+
+/// The device clock in [clockTest]s.
+var now = DateTime.utc(2026, 12, 4, 12);
+
+void clockTest(String description, Future<void> Function() body) =>
+    test(description, () => withClock(Clock(() => now), body));
+
+SupabaseAppCheck appCheck(
+  FakeBackend backend,
+  AppCheckProvider provider, {
+  String key = anonKey,
+}) => SupabaseAppCheck.initialize(
+  url: projectUrl,
+  publishableKey: key,
+  provider: provider,
+  httpClient: backend.client,
+);
+
+List<String?> headers(Iterable<http.Request> requests) => [
+  for (final request in requests) request.headers['x-app-check'],
+];
+
+http.Response jsonResponse(
+  Object body, {
+  int status = 200,
+  Map<String, String> headers = const {},
+}) => http.Response(
+  jsonEncode(body),
+  status,
+  headers: {'content-type': 'application/json', ...headers},
+);
+
+final unknownKey = jsonResponse({'error': 'unknown_key'}, status: 401);
+
+/// The exchange Edge Function, and [app] for the app's own requests.
+class FakeBackend {
+  final requests = <http.Request>[];
+
+  /// Answers to `exchange`, in order. Then a new token, valid for an hour.
+  final exchangeAnswers = <http.Response>[];
+
+  http.Response Function(http.Request request) app = (_) =>
+      jsonResponse(<Object>[]);
+
+  var _tokens = 0;
+
+  late final client = MockClient((request) async {
+    requests.add(request);
+    return switch (request.url.path) {
+      '/functions/v1/app-check/challenge' => jsonResponse({
+        'challenge': 'challenge-${challenges.length}',
+      }),
+      '/functions/v1/app-check/exchange' =>
+        exchangeAnswers.isNotEmpty
+            ? exchangeAnswers.removeAt(0)
+            : jsonResponse(
+                {
+                  'token': 'token-${++_tokens}',
+                  'expiresAt': now
+                      .add(const Duration(hours: 1))
+                      .toIso8601String(),
+                },
+                headers: {'date': formatHttpDate(now)},
+              ),
+      _ => app(request),
+    };
+  });
+
+  List<http.Request> get challenges => _to('challenge');
+  List<http.Request> get exchanges => _to('exchange');
+  List<http.Request> get appRequests => [
+    for (final r in requests)
+      if (!r.url.path.startsWith('/functions/v1/app-check/')) r,
+  ];
+
+  List<http.Request> _to(String route) => [
+    for (final r in requests)
+      if (r.url.path == '/functions/v1/app-check/$route') r,
+  ];
+}
+
+/// Answers with [results] in order (an attestation, or a [PlatformException]
+/// to throw), then with a Play Integrity token.
+class FakeProvider implements AppAttestProvider {
+  FakeProvider([List<Object>? results]) : results = results ?? [];
+
+  final List<Object> results;
+  final challenges = <String>[];
+  var deletes = 0;
+
+  @override
+  Future<AppCheckAttestation> attest(Uint8List challenge) async {
+    challenges.add(utf8.decode(challenge));
+    final result = results.isEmpty
+        ? const PlayIntegrityToken('integrity')
+        : results.removeAt(0);
+    if (result is PlatformException) throw result;
+    return result as AppCheckAttestation;
+  }
+
+  @override
+  Future<void> deleteKey() async => deletes++;
+}
+
+class HungProvider implements AppCheckProvider {
+  @override
+  Future<AppCheckAttestation> attest(Uint8List challenge) =>
+      Completer<AppCheckAttestation>().future;
 }

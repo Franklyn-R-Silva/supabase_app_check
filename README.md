@@ -139,9 +139,35 @@ The challenge is consumed before Google or Apple data is checked, and only once.
 
 Tests: `tool/test_deno.sh` runs the handler against a fake PostgREST and Google, with real App Attest attestations.
 
+## Flutter: the token on every Supabase request
+
+Pass a `SupabaseAppCheck` as the `httpClient` of `Supabase.initialize`, with the same URL and key:
+
+```dart
+await Supabase.initialize(
+  url: supabaseUrl,
+  publishableKey: supabaseKey,
+  httpClient: SupabaseAppCheck.initialize(
+    url: supabaseUrl,
+    publishableKey: supabaseKey, // or the legacy anon key
+    cloudProjectNumber: 123456789012, // Android
+  ),
+);
+```
+
+PostgREST, Storage, Functions and Auth requests then carry the `x-app-check` header. Realtime's websocket does not ([#15](../../issues/15)). Pass this client only to Supabase: the token is for your project.
+
+- **Provider:** `PlayIntegrityProvider` on Android (it needs `cloudProjectNumber`), `AppAttestProvider` on iOS. Web and desktop send no header. `provider:` replaces that choice.
+- **Token:** on the first request it gets a challenge from the [`app-check` Edge Function](#exchange-edge-function), attests it and exchanges the attestation for a token. The token stays in memory and is refreshed in the background 5 minutes before it expires; concurrent requests share one refresh. The lifetime is measured against the response's `Date` header, so a device clock that is off does not matter. The two exchange calls go straight to the underlying client, not through the header wrapper. The key goes in `apikey`, and in `Authorization: Bearer` only when it is a legacy JWT key, as `supabase_flutter` does for Edge Functions.
+- **Failures never block the app:** if attestation or the exchange fails, or takes longer than 15 seconds, the request goes out without the header and the backend decides. Refreshes then back off (30 seconds, doubling up to 32 minutes), so a device that cannot attest does not spend the Play Integrity quota. `401 unknown_key` deletes the App Attest key and attests a new one, once; every other failure, including `503 app_check_unavailable`, keeps the key.
+- **Rejected token:** a `401 {"error":"app_check_required"}` (what `requireAppCheck` answers) drops the token, gets a new one and sends the request again, once. Only requests with a buffered body are sent again; a multipart or streamed upload gets the 401. A `503 app_check_unavailable` keeps the token and is not sent again.
+- `getToken()` returns the current token, or `null`, for your own calls to the same project.
+
+The package depends on `http`, not on `supabase_flutter`, so it does not pin your `supabase_flutter` version (older versions name the key `anonKey`).
+
 ## Flutter providers
 
-An `AppCheckProvider` turns a challenge from the exchange endpoint into a platform attestation. Getting the challenge, exchanging the attestation for an App Check token and sending the `x-app-check` header come next ([#6](../../issues/6)).
+An `AppCheckProvider` turns a challenge from the exchange endpoint into a platform attestation. `SupabaseAppCheck` calls it for you; use a provider directly only if you call the exchange endpoint yourself.
 
 ```dart
 final AppCheckProvider provider = Platform.isAndroid
