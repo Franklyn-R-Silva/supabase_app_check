@@ -295,7 +295,13 @@ async function rateLimit(
   const count = await rpc(env, fetch, "app_check_count_request", {
     p_ip_hash: bytea(new Uint8Array(ipHash)),
   });
-  if ((count as number) > limit) {
+  // null > limit is false: anything but a number must fail closed, as a 503.
+  if (typeof count !== "number") {
+    throw new Error(
+      `app_check_count_request returned ${JSON.stringify(count)}`,
+    );
+  }
+  if (count > limit) {
     // Until the minute the database counts in is over, by this clock.
     throw new Refusal(429, "rate_limited", 60 - now.getUTCSeconds());
   }

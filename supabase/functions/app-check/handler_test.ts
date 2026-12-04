@@ -87,6 +87,8 @@ function backend(env = ENV, now = NOW) {
     calls: [] as string[],
     /** rpc names that fail with HTTP 500. */
     down: new Set<string>(),
+    /** rpc names answered with this body instead. */
+    fixed: new Map<string, unknown>(),
   };
   const google = { calls: 0, status: 200, payload: undefined as unknown };
 
@@ -112,6 +114,7 @@ function backend(env = ENV, now = NOW) {
     const args = JSON.parse(String(init?.body));
     db.calls.push(fn);
     if (db.down.has(fn)) return new Response("down", { status: 500 });
+    if (db.fixed.has(fn)) return Response.json(db.fixed.get(fn));
 
     const key = db.keys.get(args.p_key_id);
     switch (fn) {
@@ -698,6 +701,20 @@ Deno.test("the rate limit failing is a 503, not a way around it", async () => {
     "app_check_count_request",
     "app_check_count_request",
   ], 0]);
+});
+
+Deno.test("a count that is not a number is a 503, not a way around the limit", async () => {
+  for (const answer of [null, "1", [], {}]) {
+    const { db, call } = backend();
+    db.fixed.set("app_check_count_request", answer);
+    assertEquals(
+      await call("challenge", undefined, "POST", IP),
+      unavailable,
+      JSON.stringify(answer),
+    );
+    assertEquals(db.calls, ["app_check_count_request"]);
+    assertEquals(db.challenges.size, 0);
+  }
 });
 
 Deno.test("an invalid APP_CHECK_RATE_LIMIT is a 503 that names it", async () => {
