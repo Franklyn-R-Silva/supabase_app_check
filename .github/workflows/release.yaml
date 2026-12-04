@@ -1,0 +1,81 @@
+name: Release
+
+# Publishes to pub.dev when a version tag (e.g. v0.1.0) is pushed, once the
+# tag, pubspec.yaml and CHANGELOG.md agree and CI passes on the tagged commit.
+# RELEASING.md has the one-time setup and the steps.
+
+on:
+  push:
+    tags:
+      - "v*"
+
+# Each job asks for what it needs; nothing is granted by default.
+permissions: {}
+
+jobs:
+  verify:
+    name: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The top released section is the first "## " heading other than
+      # "## Unreleased": `## 0.1.0`, or `## 0.1.0 - 2026-12-04`.
+      - name: Verify the tag, pubspec.yaml and CHANGELOG.md agree
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          pubspec=$(grep '^version:' pubspec.yaml | awk '{print $2}')
+          changelog=$(awk '/^## / && $2 != "Unreleased" {print $2; exit}' CHANGELOG.md)
+          echo "tag=$tag pubspec=$pubspec changelog=$changelog"
+          if [ "$tag" != "$pubspec" ] || [ "$tag" != "$changelog" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME, pubspec.yaml (version: $pubspec) and the top released section of CHANGELOG.md (## ${changelog:-none}) must name the same version"
+            exit 1
+          fi
+
+  # All of CI (Flutter, SQL, Deno, the publish dry-run) on the tagged commit,
+  # which may be one CI never ran on. Analysis and tests run third-party code
+  # (dev dependencies), so they get a read-only token: ci.yaml's jobs cannot
+  # ask for more than this.
+  ci:
+    name: ci
+    needs: verify
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yaml
+
+  publish:
+    name: publish
+    needs: ci
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # pub.dev only accepts an OIDC token from this repo, for a v{{version}} tag,
+    # from this environment (Settings > Environments restricts it to v* tags).
+    environment: pub.dev
+    permissions:
+      contents: read
+      id-token: write # the OIDC token pub.dev trades for a one-off credential
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Only here for its OIDC step: it registers the pub.dev token in the pub
+      # config that Flutter's pub reads too.
+      - uses: dart-lang/setup-dart@2286a0c042b44434fe26d292bbce8d34f7ec662b # v1.8.2
+
+      # No cache: a release builds from a clean SDK, not from anything an
+      # earlier run left behind.
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with:
+          channel: stable
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Publish to pub.dev
+        run: flutter pub publish --force
