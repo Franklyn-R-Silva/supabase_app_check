@@ -39,13 +39,11 @@ Future<void>? _loaded;
 /// A token from a Turnstile widget rendered with [cData], which shows itself
 /// only when Cloudflare wants the visitor to interact.
 Future<String> turnstileToken(String siteKey, String cData) async {
-  try {
-    await (_loaded ??= _load()).timeout(_timeout);
-  } catch (_) {
-    _loaded = null; // failed or stalled: let the next call try again
-    rethrow;
-  }
+  // A stalled load stays pending for the next call, which a second <script>
+  // would not help: if both loaded, api.js would run twice.
+  await (_loaded ??= _load()).timeout(_timeout);
   final token = Completer<String>();
+  JSAny? error;
   // Above the Flutter view, for the interactive challenge.
   final container = _document.createElement('div')
     ..setAttribute(
@@ -62,14 +60,28 @@ Future<String> turnstileToken(String siteKey, String cData) async {
         ..['sitekey'] = siteKey.toJS
         ..['cData'] = cData.toJS
         ..['appearance'] = 'interaction-only'.toJS
-        ..['callback'] = ((JSString value) => token.complete(value.toDart)).toJS
+        ..['callback'] = ((JSString value) {
+          if (!token.isCompleted) token.complete(value.toDart);
+        }).toJS
+        // Turnstile retries by itself (retry: auto) and calls this on every
+        // failure; returning nothing leaves the error to it, so only the
+        // timeout ends the attempt.
         ..['error-callback'] = ((JSAny? code) {
-          token.completeError(Exception('Turnstile error $code'));
+          error = code;
         }).toJS,
     );
-    return await token.future.timeout(_timeout);
+    return await token.future.timeout(
+      _timeout,
+      onTimeout: () =>
+          throw TimeoutException('No Turnstile token, last error $error'),
+    );
   } finally {
-    if (widgetId != null) _turnstile!.remove(widgetId);
+    // Cleanup must neither lose the token nor leave the container behind.
+    try {
+      if (widgetId != null) _turnstile!.remove(widgetId);
+    } catch (_) {
+      // The widget goes with its container.
+    }
     container.remove();
   }
 }
@@ -81,6 +93,7 @@ Future<void> _load() {
   script['onload'] = (() => loaded.complete()).toJS;
   script['onerror'] = ((JSAny? _) {
     script.remove();
+    _loaded = null; // let the next call try again
     loaded.completeError(Exception('Turnstile could not load $_api'));
   }).toJS;
   _document.head.append(script);

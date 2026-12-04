@@ -237,8 +237,8 @@ final class TurnstileToken extends AppCheckAttestation {
 
 /// Web: Cloudflare Turnstile. Renders a Turnstile widget with the challenge as
 /// its `cData`, above the app; it shows itself only when Cloudflare wants the
-/// visitor to interact, and is removed once it has a token, an error or 15
-/// seconds have passed.
+/// visitor to interact, and is removed once it has a token or 15 seconds have
+/// passed. Turnstile retries a failed run by itself in that time.
 ///
 /// It proves a real browser on one of the widget's hostnames, not your app.
 ///
@@ -265,7 +265,9 @@ class TurnstileProvider implements AppCheckProvider {
 /// When no token can be had (attestation or exchange failed, or took longer
 /// than 15 seconds), the request goes out without the header and the backend
 /// decides; refreshes then back off from 30 seconds up to 32 minutes. They
-/// also back off when the backend rejects a fresh token too. A request that
+/// also back off when the backend rejects a fresh token too. Exchanges run
+/// one at a time, 15 seconds at most each, so a refresh queued behind
+/// [getLimitedUseToken] exchanges waits for them first. A request that
 /// already has an `x-app-check` header, such as one carrying a
 /// [getLimitedUseToken] token, goes out as it is.
 class SupabaseAppCheck extends http.BaseClient {
