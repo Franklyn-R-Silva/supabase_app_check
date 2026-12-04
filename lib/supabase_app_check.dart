@@ -293,13 +293,12 @@ class SupabaseAppCheck extends http.BaseClient {
     int? cloudProjectNumber,
     String? turnstileSiteKey,
     AppCheckProvider? provider,
-    String? appVersion,
+    this._appVersion,
     http.Client? httpClient,
   }) : _url = Uri.parse(url),
        _key = publishableKey,
        _provider =
            provider ?? _platformProvider(cloudProjectNumber, turnstileSiteKey),
-       _appVersion = appVersion,
        _inner = httpClient ?? http.Client();
 
   final Uri _url;
@@ -382,8 +381,9 @@ class SupabaseAppCheck extends http.BaseClient {
 
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) async {
-    // The caller's own token, such as a limited-use one: neither replaced
-    // nor resent with another.
+    // The caller's own x-app-check token: neither replaced nor resent with
+    // another. A limited-use token goes in x-app-check-limited-use instead,
+    // and gets the normal token added next to it.
     if (request.headers.containsKey(_header)) return _inner.send(request);
     final url = request.url;
     // A token sent to another host could be replayed against this project.
