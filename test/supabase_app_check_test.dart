@@ -567,7 +567,7 @@ void main() {
     });
 
     clockTest('offline: backs off 30 s each time, without growing', () async {
-      final backend = FakeBackend()..offline = true;
+      final backend = FakeBackend()..offline = (_) => true;
       final client = appCheck(backend, FakeProvider());
       for (var i = 0; i < 7; i++) {
         for (var j = 0; j < 2; j++) {
@@ -579,12 +579,28 @@ void main() {
         now = now.add(const Duration(seconds: 30));
       }
 
-      backend.offline = false;
+      backend.offline = (_) => false;
       await client.get(todos);
 
       // One challenge per 30 s: the second request of each pair backs off.
       expect(backend.challenges, hasLength(8));
       expect(headers(backend.appRequests).last, 'token-1');
+    });
+
+    clockTest('a network error after attesting grows the backoff', () async {
+      // The challenge goes through; the exchange, once attested, does not.
+      final backend = FakeBackend()
+        ..offline = (r) => r.url.path.endsWith('/app-check/exchange');
+      final provider = FakeProvider();
+      final client = appCheck(backend, provider);
+
+      expect(await client.getToken(), isNull); // next try in 30 s
+      now = now.add(const Duration(seconds: 30));
+      expect(await client.getToken(), isNull); // next try in 60 s
+      now = now.add(const Duration(seconds: 59));
+      expect(await client.getToken(), isNull);
+
+      expect(provider.challenges, hasLength(2));
     });
 
     clockTest('a failed attestation sends no header and backs off', () async {
@@ -1087,14 +1103,14 @@ class FakeBackend {
   http.Response Function(http.Request request) app = (_) =>
       jsonResponse(<Object>[]);
 
-  /// Whether every call fails as on a device with no network.
-  var offline = false;
+  /// Which calls fail as on a device with no network.
+  bool Function(http.Request request) offline = (_) => false;
 
   var _tokens = 0;
 
   late final client = MockClient((request) async {
     requests.add(request);
-    if (offline) throw http.ClientException('offline', request.url);
+    if (offline(request)) throw http.ClientException('offline', request.url);
     return switch (request.url.path) {
       '/functions/v1/app-check/challenge' => jsonResponse({
         'challenge': 'challenge-${challenges.length}',

@@ -268,12 +268,13 @@ class TurnstileProvider implements AppCheckProvider {
 /// When no token can be had (attestation or exchange failed, or took longer
 /// than 15 seconds), the request goes out without the header and the backend
 /// decides; refreshes then back off from 30 seconds up to 32 minutes, though
-/// a network error does not lengthen it. They also back off when the backend
-/// rejects a fresh token too. Exchanges run one at a time, so a refresh
-/// queued behind [getLimitedUseToken] exchanges waits for them first; one that
-/// times out after 15 seconds is no longer waited for, though its attestation
-/// may still be running. A request that already has an `x-app-check` header,
-/// such as one carrying a [getLimitedUseToken] token, goes out as it is.
+/// a network error before attesting does not lengthen it. They also back off
+/// when the backend rejects a fresh token too. Exchanges run one at a time, so
+/// a refresh queued behind [getLimitedUseToken] exchanges waits for them
+/// first; one that times out after 15 seconds is no longer waited for, though
+/// its attestation may still be running. A request that already has an
+/// `x-app-check` header, such as one carrying a [getLimitedUseToken] token,
+/// goes out as it is.
 class SupabaseAppCheck extends http.BaseClient {
   /// Creates the client for the Supabase project at [url], with the same
   /// [publishableKey] (or legacy anon key) given to `Supabase.initialize`.
@@ -468,9 +469,10 @@ class SupabaseAppCheck extends http.BaseClient {
       _failures = 0;
       return token.value;
     } catch (error) {
-      // Backing off keeps a broken device from spending Play Integrity quota.
-      // An offline device never reached Google: its backoff does not grow.
-      _backOff(error is http.ClientException ? _failures : _failures++);
+      // Backing off keeps a broken device from spending Play Integrity quota,
+      // which is per app. A device offline before attesting spent none: its
+      // backoff does not grow.
+      _backOff(error is _Offline ? _failures : _failures++);
       developer.log(
         'App Check token refresh failed',
         name: 'supabase_app_check',
@@ -493,10 +495,15 @@ class SupabaseAppCheck extends http.BaseClient {
     bool keyDeleted = false,
     bool limitedUse = false,
   }) async {
+    String? challenge;
     // A debug token is bound to no challenge, so none is asked for.
-    final challenge = provider is DebugProvider
-        ? null
-        : (await _post('challenge')).json['challenge'] as String;
+    if (provider is! DebugProvider) {
+      try {
+        challenge = (await _post('challenge')).json['challenge'] as String;
+      } on http.ClientException catch (e) {
+        throw _Offline(e);
+      }
+    }
     final attestation = await provider.attest(utf8.encode(challenge ?? ''));
     final _Response response;
     try {
@@ -603,6 +610,16 @@ typedef _Token = ({
   DateTime expiresAt,
 });
 typedef _Response = ({Map<String, Object?> json, Map<String, String> headers});
+
+/// A network error on the challenge call, before any attestation was spent.
+final class _Offline implements Exception {
+  _Offline(this.error);
+
+  final http.ClientException error;
+
+  @override
+  String toString() => '$error';
+}
 
 /// A non-200 answer from the exchange function.
 final class _Rejected implements Exception {
