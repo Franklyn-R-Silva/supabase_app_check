@@ -31,7 +31,11 @@ String hex(Object? data) => [
   for (final byte in data! as Uint8List) byte.toRadixString(16).padLeft(2, '0'),
 ].join();
 
-PlatformException platformError(String code) => PlatformException(code: code);
+PlatformException platformError(String code, [Object? details]) =>
+    PlatformException(code: code, details: details);
+
+// DCErrorDomain, which the iOS plugin sends as the error details.
+const deviceCheckDomain = 'com.apple.devicecheck.error';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -101,6 +105,27 @@ void main() {
         throwsA(isA<PlatformException>().having((e) => e.code, 'code', '-3')),
       );
       expect(methods, ['prepareIntegrityToken', 'requestIntegrityToken']);
+    });
+
+    test('concurrent calls on an expired provider share one prepare', () async {
+      var prepares = 0;
+      mockPlatform((call) {
+        if (call.method == 'prepareIntegrityToken') {
+          prepares++;
+          return null;
+        }
+        if (prepares == 1) throw platformError('-19');
+        return 'token';
+      });
+      final provider = PlayIntegrityProvider(cloudProjectNumber: 1);
+
+      final tokens = await Future.wait([
+        provider.attest(challenge),
+        provider.attest(challenge),
+      ]);
+
+      expect([for (final t in tokens) t.token], ['token', 'token']);
+      expect(prepares, 2);
     });
 
     test('a failed warm-up runs again on the next call', () async {
@@ -183,7 +208,7 @@ void main() {
         mockPlatform(
           (call) => switch (call.method) {
             'readKeyId' => 'old-key',
-            'generateAssertion' => throw platformError('3'),
+            'generateAssertion' => throw platformError('3', deviceCheckDomain),
             'generateKey' => 'key-2',
             'attestKey' => bytes,
             _ => null,
@@ -217,6 +242,22 @@ void main() {
       await expectLater(
         const AppAttestProvider().attest(challenge),
         throwsA(isA<PlatformException>().having((e) => e.code, 'code', '0')),
+      );
+      expect(methods, ['readKeyId', 'generateAssertion']);
+    });
+
+    test('code 3 from another error domain keeps the key', () async {
+      mockPlatform(
+        (call) => switch (call.method) {
+          'readKeyId' => 'key-1',
+          'generateAssertion' => throw platformError('3', 'NSCocoaErrorDomain'),
+          _ => null,
+        },
+      );
+
+      await expectLater(
+        const AppAttestProvider().attest(challenge),
+        throwsA(isA<PlatformException>().having((e) => e.code, 'code', '3')),
       );
       expect(methods, ['readKeyId', 'generateAssertion']);
     });
