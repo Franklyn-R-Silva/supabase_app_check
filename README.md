@@ -14,7 +14,24 @@ Run [`supabase/app_check.sql`](supabase/app_check.sql) in the SQL editor or as a
 | `app_check.tokens` | Issued tokens: the sha256 of each token, `app_id`, `platform` (`android` or `ios`), `created_at`, `expires_at`. No access for `anon`, `authenticated` or `service_role`. |
 | `app_check.issue_token(app_id, platform, ttl default '1 hour')` | Stores a new token and returns it, the only time it is visible. `service_role` only, for the Edge Function. |
 | `app_check.verified()` | `stable`, returns true when the request's `x-app-check` header holds a token that was issued and has not expired. `anon` and `authenticated` can call it. |
-| `app-check-delete-expired` | An hourly pg_cron job that deletes expired tokens, scheduled only where pg_cron is enabled. |
+| `app_check.challenges` | Single-use challenges: the sha256 of each one and `expires_at`. No access for `anon`, `authenticated` or `service_role`. |
+| `app_check.issue_challenge()` | Stores a new challenge, valid for 5 minutes, and returns it. `service_role` only. |
+| `app_check.consume_challenge(challenge)` | True the first time for an issued, unexpired challenge, false otherwise; checking and deleting is one statement, so it works once even under concurrent calls. `service_role` only. |
+| `public.app_check_issue_token(p_app_id, p_platform, p_ttl)`, `public.app_check_issue_challenge()`, `public.app_check_consume_challenge(p_challenge)` | Thin wrappers over `issue_token`, `issue_challenge` and `consume_challenge`, for the Edge Function. `service_role` only. |
+| `app-check-delete-expired` | An hourly pg_cron job that deletes expired tokens and challenges, scheduled only where pg_cron is enabled. |
+
+The Edge Function calls the `public` wrappers with the service role key through supabase-js, so the `app_check` schema stays out of the Data API and there is no extra setup step:
+
+```ts
+const { data: token, error } = await supabase.rpc("app_check_issue_token", {
+  p_app_id: "com.example.app",
+  p_platform: "android",
+});
+```
+
+The script revokes them from `anon` and `authenticated` (Supabase grants execute on new `public` functions to both by default), and they run as the caller, so even a grant to `anon` by mistake is refused by the `service_role`-only functions underneath.
+
+A challenge is 43 characters of base64url. The app uses the string as it is, never base64-decoded: its UTF-8 bytes are the App Attest `challenge` (attestation) and `clientData` (assertion), hashed into `clientDataHash`; the string itself is the Play Integrity `requestHash`.
 
 Require it in RLS policies, wrapped in `select` so Postgres runs it once per query instead of once per row:
 

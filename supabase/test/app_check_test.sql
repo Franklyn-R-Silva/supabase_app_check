@@ -91,6 +91,8 @@ begin
          'the cleanup job, hourly';
   assert (select relrowsecurity from pg_class where oid = 'app_check.tokens'::regclass),
          'rls on the tokens table';
+  assert (select relrowsecurity from pg_class where oid = 'app_check.challenges'::regclass),
+         'rls on the challenges table';
   assert (select provolatile from pg_proc where oid = 'app_check.verified()'::regprocedure) = 's',
          'verified() is stable';
 end
@@ -100,36 +102,65 @@ $$;
 do $$
 declare
   who  text;
+  fn   text;
+  tbl  text;
   priv text;
 begin
-  foreach who in array array['anon', 'authenticated'] loop
-    assert has_function_privilege(who, 'app_check.verified()', 'execute'), who || ' runs verified()';
-    assert not has_function_privilege(who, 'app_check.issue_token(text, text, interval)', 'execute'),
-           who || ' cannot issue tokens';
-    foreach priv in array array['select', 'insert', 'update', 'delete', 'truncate'] loop
-      assert not has_table_privilege(who, 'app_check.tokens', priv), who || ' ' || priv || ' on tokens';
+  foreach fn in array array['app_check.issue_token(text, text, interval)',
+                            'app_check.issue_challenge()',
+                            'app_check.consume_challenge(text)',
+                            'public.app_check_issue_token(text, text, interval)',
+                            'public.app_check_issue_challenge()',
+                            'public.app_check_consume_challenge(text)'] loop
+    assert has_function_privilege('service_role', fn, 'execute'), 'service_role runs ' || fn;
+    foreach who in array array['public', 'anon', 'authenticated'] loop
+      assert not has_function_privilege(who, fn, 'execute'), who || ' cannot run ' || fn;
     end loop;
   end loop;
-  assert not has_function_privilege('public', 'app_check.issue_token(text, text, interval)', 'execute'),
-         'public cannot issue tokens';
-  assert has_function_privilege('service_role', 'app_check.issue_token(text, text, interval)', 'execute'),
-         'service_role issues tokens';
+  foreach who in array array['anon', 'authenticated'] loop
+    assert has_function_privilege(who, 'app_check.verified()', 'execute'), who || ' runs verified()';
+    foreach tbl in array array['app_check.tokens', 'app_check.challenges'] loop
+      foreach priv in array array['select', 'insert', 'update', 'delete', 'truncate'] loop
+        assert not has_table_privilege(who, tbl, priv), who || ' ' || priv || ' on ' || tbl;
+      end loop;
+    end loop;
+  end loop;
   assert has_function_privilege('service_role', 'app_check.verified()', 'execute'),
          'service_role runs verified()';
   assert not has_table_privilege('service_role', 'app_check.tokens', 'select'),
          'service_role goes through issue_token, not the table';
+  assert not has_table_privilege('service_role', 'app_check.challenges', 'select'),
+         'service_role goes through the challenge functions, not the table';
 end
 $$;
 
 do $$
+declare
+  who text;
 begin
-  perform test.act_as('anon');
-  perform test.expect_error('select * from app_check.tokens', '42501');
-  perform test.expect_error($q$select app_check.issue_token('com.example.app', 'android')$q$, '42501');
-  perform test.act_as('authenticated');
-  perform test.expect_error('select * from app_check.tokens', '42501');
-  perform test.expect_error($q$select app_check.issue_token('com.example.app', 'android')$q$, '42501');
+  foreach who in array array['anon', 'authenticated'] loop
+    perform test.act_as(who);
+    perform test.expect_error('select * from app_check.tokens', '42501');
+    perform test.expect_error('select * from app_check.challenges', '42501');
+    perform test.expect_error($q$select app_check.issue_token('com.example.app', 'android')$q$, '42501');
+    perform test.expect_error($q$select public.app_check_issue_token('com.example.app', 'android')$q$, '42501');
+    perform test.expect_error('select app_check.issue_challenge()', '42501');
+    perform test.expect_error('select public.app_check_issue_challenge()', '42501');
+    perform test.expect_error($q$select app_check.consume_challenge('x')$q$, '42501');
+    perform test.expect_error($q$select public.app_check_consume_challenge('x')$q$, '42501');
+  end loop;
   perform test.act_as('postgres');
+end
+$$;
+
+\echo '== the public wrappers run as the caller: granting one to anon by mistake gives nothing'
+do $$
+begin
+  grant execute on function public.app_check_issue_token(text, text, interval) to anon;
+  perform test.act_as('anon');
+  perform test.expect_error($q$select public.app_check_issue_token('com.example.app', 'android')$q$, '42501');
+  perform test.act_as('postgres');
+  revoke execute on function public.app_check_issue_token(text, text, interval) from anon;
 end
 $$;
 
@@ -196,16 +227,114 @@ begin
 end
 $$;
 
-\echo '== the cleanup job deletes expired tokens only'
+\echo '== app_check_issue_token(): what the Edge Function calls, a token verified() accepts'
 do $$
 declare
-  v_valid text := app_check.issue_token('com.example.app', 'android');
+  v_token text;
 begin
+  perform test.act_as('service_role');
+  v_token := public.app_check_issue_token('com.example.app', 'ios');
+  perform test.expect_error($q$select public.app_check_issue_token('com.example.app', 'web')$q$, '22023');
+  perform test.act_as('postgres');
+  assert (select count(*) from app_check.tokens
+           where token_hash = sha256(convert_to(v_token, 'UTF8'))
+             and platform = 'ios' and expires_at = now() + interval '1 hour') = 1,
+         'one row, valid for the default hour';
+
+  perform test.act_as('anon', test.headers(v_token));
+  assert app_check.verified(), 'the token is accepted';
+  perform test.act_as('postgres');
+end
+$$;
+
+\echo '== challenges: stored hashed, valid 5 minutes, accepted exactly once'
+do $$
+declare
+  v_challenge text;
+  v_expired   text;
+begin
+  perform test.act_as('service_role');
+  v_challenge := public.app_check_issue_challenge();
+  v_expired := public.app_check_issue_challenge();
+  perform test.act_as('postgres');
+
+  assert v_challenge ~ '^[A-Za-z0-9_-]{43}$', format('a 43-character base64url challenge, got %s', v_challenge);
+  assert v_challenge <> v_expired, 'challenges differ';
+  assert (select count(*) from app_check.challenges
+           where challenge_hash = sha256(convert_to(v_challenge, 'UTF8'))
+             and expires_at = now() + interval '5 minutes') = 1,
+         'one row, its hash, valid for 5 minutes';
+  update app_check.challenges set expires_at = now() - interval '1 second'
+   where challenge_hash = sha256(convert_to(v_expired, 'UTF8'));
+
+  perform test.act_as('service_role');
+  -- Refused values first: they must not use up the real one.
+  assert not public.app_check_consume_challenge(rpad('forged', 43, '_')), 'a wrong value';
+  assert not public.app_check_consume_challenge(encode(sha256(convert_to(v_challenge, 'UTF8')), 'hex')),
+         'the stored hash is not a challenge';
+  assert not public.app_check_consume_challenge(''), 'empty';
+  assert not public.app_check_consume_challenge(null), 'null';
+  assert not public.app_check_consume_challenge(v_expired), 'an expired challenge';
+  assert public.app_check_consume_challenge(v_challenge), 'the challenge, the first time';
+  assert not public.app_check_consume_challenge(v_challenge), 'the same challenge, a second time';
+  perform test.act_as('postgres');
+end
+$$;
+
+\echo '== two concurrent consumes of one challenge: only the first gets true'
+create extension dblink;
+do $$
+declare
+  v_conn      text := format('host=127.0.0.1 dbname=%s user=%s', current_database(), current_user);
+  v_challenge text;
+  v_consume   text;
+  v_pid       int;
+begin
+  perform dblink_connect('first', v_conn);
+  perform dblink_connect('second', v_conn);
+  -- Issued and committed on its own connection, so both sessions see it.
+  select c into v_challenge from dblink('first', 'select app_check.issue_challenge()') as t(c text);
+  v_consume := format('select public.app_check_consume_challenge(%L)', v_challenge);
+  perform dblink_exec('first', 'set role service_role');
+  perform dblink_exec('second', 'set role service_role');
+
+  -- The first consume gets true and holds its transaction open.
+  perform dblink_exec('first', 'begin');
+  assert (select ok from dblink('first', v_consume) as t(ok boolean)), 'the first consume';
+
+  -- The second starts before the first commits and waits for its row lock.
+  select pid into v_pid from dblink('second', 'select pg_backend_pid()') as t(pid int);
+  perform dblink_send_query('second', v_consume);
+  for i in 1..500 loop
+    exit when cardinality(pg_blocking_pids(v_pid)) > 0;
+    perform pg_sleep(0.01);
+  end loop;
+  assert cardinality(pg_blocking_pids(v_pid)) > 0, 'the second consume waits for the first';
+
+  perform dblink_exec('first', 'commit');
+  assert not (select ok from dblink_get_result('second') as t(ok boolean)), 'the second consume';
+  perform dblink_disconnect('first');
+  perform dblink_disconnect('second');
+end
+$$;
+
+\echo '== the cleanup job deletes expired tokens and challenges only'
+do $$
+declare
+  v_valid     text := app_check.issue_token('com.example.app', 'android');
+  v_challenge text := app_check.issue_challenge();
+begin
+  perform app_check.issue_challenge();
   update app_check.tokens set expires_at = now() - interval '1 second'
    where token_hash <> sha256(convert_to(v_valid, 'UTF8'));
+  update app_check.challenges set expires_at = now() - interval '1 second'
+   where challenge_hash <> sha256(convert_to(v_challenge, 'UTF8'));
   execute (select command from cron.job where jobname = 'app-check-delete-expired');
   assert (select array_agg(token_hash) from app_check.tokens) = array[sha256(convert_to(v_valid, 'UTF8'))],
          'only the valid token is left';
+  assert (select array_agg(challenge_hash) from app_check.challenges)
+         = array[sha256(convert_to(v_challenge, 'UTF8'))],
+         'only the valid challenge is left';
 end
 $$;
 
