@@ -2,10 +2,11 @@
 //
 // The handler runs for real, with the real verifiers; PostgREST and Google
 // are a fake fetch. The fake database behaves like supabase/app_check.sql
-// (single-use challenges, a counter that only moves forward), whose own tests
+// (single-use challenges, a counter that only moves forward, requests counted
+// per address, all in one minute), whose own tests
 // are in supabase/test/app_check_test.sql. iOS attestations are Apple's real
 // ones from the fixtures; assertions are signed here with a fresh P-256 key.
-import { assert, assertEquals } from "jsr:@std/assert@1.0.19";
+import { assert, assertEquals, assertMatch } from "jsr:@std/assert@1.0.19";
 import { concat } from "jsr:@std/bytes@1.0.6";
 import { encodeCbor } from "jsr:@std/cbor@0.1.10";
 import { p256 } from "npm:@noble/curves@2.4.0/nist.js";
@@ -75,11 +76,13 @@ const verdict = (challenge: string) => ({
 type Key = { app_id: string; public_key: string; counter: number };
 
 /** A fake PostgREST and Google behind one fetch, and the handler on top. */
-function backend(env = ENV) {
+function backend(env = ENV, now = NOW) {
   const db = {
     challenges: new Set<string>(),
     keys: new Map<string, Key>(),
     tokens: [] as Record<string, unknown>[],
+    /** Requests per p_ip_hash, all in one minute. */
+    counts: new Map<string, number>(),
     /** rpc names called, in order. */
     calls: [] as string[],
     /** rpc names that fail with HTTP 500. */
@@ -112,6 +115,11 @@ function backend(env = ENV) {
 
     const key = db.keys.get(args.p_key_id);
     switch (fn) {
+      case "app_check_count_request": {
+        const count = (db.counts.get(args.p_ip_hash) ?? 0) + 1;
+        db.counts.set(args.p_ip_hash, count);
+        return Response.json(count);
+      }
       case "app_check_issue_challenge": {
         const challenge = crypto.randomUUID();
         db.challenges.add(challenge);
@@ -146,22 +154,22 @@ function backend(env = ENV) {
   const fetch: typeof globalThis.fetch = (input, init) =>
     Promise.resolve(respond(String(input), init));
 
-  const call = async (
-    route: string,
-    body?: unknown,
-    method = "POST",
-  ) => {
-    const response = await handle(
+  /** The handler's response; `ip` is what Cloudflare would put in cf-connecting-ip. */
+  const send = (route: string, body?: unknown, method = "POST", ip?: string) =>
+    handle(
       new Request(`http://localhost/app-check/${route}`, {
         method,
+        headers: ip ? { "cf-connecting-ip": ip } : {},
         body: body === undefined
           ? undefined
-          : typeof body === "string"
+          : typeof body === "string" || body instanceof ReadableStream
           ? body
           : JSON.stringify(body),
       }),
-      { env: (name) => env[name], fetch, now: NOW },
+      { env: (name) => env[name], fetch, now },
     );
+  const call = async (...args: Parameters<typeof send>) => {
+    const response = await send(...args);
     return { status: response.status, body: await response.json() };
   };
   /** A challenge the fake database knows, without calling the handler. */
@@ -169,13 +177,14 @@ function backend(env = ENV) {
     db.challenges.add(value);
     return value;
   };
-  return { db, google, call, challenge };
+  return { db, google, send, call, challenge };
 }
 
 const TOKEN = (n: number) => ({
   token: `token-${n}`,
   expiresAt: new Date(NOW.getTime() + 3600_000).toISOString(),
 });
+const unavailable = { status: 503, body: { error: "app_check_unavailable" } };
 
 // --- challenge route --------------------------------------------------------
 
@@ -519,7 +528,6 @@ Deno.test("Google or the database failing is a 503, not the device's fault", asy
       integrityToken: "t",
     });
   };
-  const unavailable = { status: 503, body: { error: "app_check_unavailable" } };
 
   let fake = backend();
   fake.google.status = 429; // quota
@@ -560,4 +568,185 @@ Deno.test("Google or the database failing is a 503, not the device's fault", asy
   fake = backend();
   fake.db.down.add("app_check_issue_challenge");
   assertEquals(await fake.call("challenge"), unavailable);
+});
+
+// --- abuse: rate limit and body size ------------------------------------------
+
+const IP = "203.0.113.7";
+
+Deno.test("both routes count against one limit per address; past it, 429 before the database or Google", async () => {
+  const { db, google, send, call, challenge } = backend({
+    ...ENV,
+    APP_CHECK_RATE_LIMIT: "3",
+  });
+  const c = challenge();
+  google.payload = verdict(c);
+  const android = { platform: "android", challenge: c, integrityToken: "t" };
+
+  for (let i = 0; i < 3; i++) {
+    assertEquals((await call("challenge", undefined, "POST", IP)).status, 200);
+  }
+  assertEquals(db.calls.slice(0, 2), [
+    "app_check_count_request",
+    "app_check_issue_challenge",
+  ]);
+  const issued = db.challenges.size;
+  for (
+    const response of [
+      await send("exchange", android, "POST", IP),
+      await send("challenge", undefined, "POST", IP),
+    ]
+  ) {
+    assertEquals(response.status, 429);
+    assertEquals(response.headers.get("retry-after"), "60");
+    assertEquals(await response.json(), { error: "rate_limited" });
+  }
+  assert(db.challenges.has(c), "the challenge is not used");
+  assertEquals([db.challenges.size, google.calls], [issued, 0]);
+  assertEquals(db.calls.slice(-2), [
+    "app_check_count_request",
+    "app_check_count_request",
+  ]);
+  assert(logs.includes("app-check: 429 rate_limited"));
+
+  // Another address has its own count.
+  assertEquals(
+    await call("exchange", android, "POST", "203.0.113.8"),
+    { status: 200, body: TOKEN(1) },
+  );
+  assertEquals(db.calls.slice(-3), [
+    "app_check_count_request",
+    "app_check_consume_challenge",
+    "app_check_issue_token",
+  ]);
+});
+
+Deno.test("Retry-After is the rest of the minute", async () => {
+  const { send } = backend(
+    { ...ENV, APP_CHECK_RATE_LIMIT: "1" },
+    new Date("2024-06-01T00:00:45.500Z"),
+  );
+  await (await send("challenge", undefined, "POST", IP)).json();
+  const response = await send("challenge", undefined, "POST", IP);
+  await response.json();
+  assertEquals([response.status, response.headers.get("retry-after")], [
+    429,
+    "15",
+  ]);
+});
+
+Deno.test("an IPv6 /64 counts as one address, and the database gets a keyed hash", async () => {
+  const { db, call } = backend();
+  for (
+    const ip of [
+      "2001:db8:1:2::1",
+      "2001:0DB8:1:2:ffff:ffff:ffff:ffff", // the same /64
+      "2001:db8:1:3::1", // the next /64
+      "2001:db8::1",
+      "2001:db8:0:0:1::", // the same /64
+      "203.0.113.7",
+      "::ffff:203.0.113.7", // the same IPv4 address
+      "203.0.113.8",
+    ]
+  ) {
+    assertEquals((await call("challenge", undefined, "POST", ip)).status, 200);
+  }
+  assertEquals([...db.counts.values()], [2, 1, 2, 2, 1]);
+  for (const hash of db.counts.keys()) assertMatch(hash, /^\\x[0-9a-f]{64}$/);
+  // Not a plain SHA-256, which anyone could reverse over the IPv4 space.
+  assert(!db.counts.has(bytea(sha256(utf8(IP)))));
+});
+
+Deno.test("without cf-connecting-ip nothing is counted, and verification is unchanged", async () => {
+  const { db, google, call, challenge } = backend({
+    ...ENV,
+    APP_CHECK_RATE_LIMIT: "1",
+  });
+  assertEquals((await call("challenge")).status, 200);
+  assertEquals((await call("challenge")).status, 200);
+  const c = challenge();
+  google.payload = verdict(challenge()); // bound to another challenge
+  assertEquals(
+    await call("exchange", {
+      platform: "android",
+      challenge: c,
+      integrityToken: "t",
+    }),
+    { status: 401, body: { error: "request_hash_mismatch" } },
+  );
+  assertEquals(db.counts.size, 0);
+  assert(!db.calls.includes("app_check_count_request"));
+});
+
+Deno.test("the rate limit failing is a 503, not a way around it", async () => {
+  const { db, google, call, challenge } = backend();
+  db.down.add("app_check_count_request");
+  const c = challenge();
+  google.payload = verdict(c);
+  assertEquals(await call("challenge", undefined, "POST", IP), unavailable);
+  assertEquals(
+    await call(
+      "exchange",
+      { platform: "android", challenge: c, integrityToken: "t" },
+      "POST",
+      IP,
+    ),
+    unavailable,
+  );
+  assert(db.challenges.has(c), "the challenge is not used");
+  assertEquals([db.calls, google.calls], [[
+    "app_check_count_request",
+    "app_check_count_request",
+  ], 0]);
+});
+
+Deno.test("an invalid APP_CHECK_RATE_LIMIT is a 503 that names it", async () => {
+  for (const value of ["0", "-1", "1.5", "lots"]) {
+    const { db, call } = backend({ ...ENV, APP_CHECK_RATE_LIMIT: value });
+    logs.length = 0;
+    assertEquals(
+      await call("challenge", undefined, "POST", IP),
+      unavailable,
+      value,
+    );
+    assert(logs.some((line) => line.includes("APP_CHECK_RATE_LIMIT")), value);
+    assertEquals(db.calls, [], value);
+  }
+});
+
+Deno.test("a body over 32 KiB is 413, read no further, and leaves the challenge unused", async () => {
+  const { db, google, call, challenge } = backend();
+  const c = challenge();
+  google.payload = verdict(c);
+  /** A genuine Android request of exactly `size` bytes. */
+  const request = (size: number) => {
+    const empty = { platform: "android", challenge: c, integrityToken: "" };
+    return JSON.stringify({
+      ...empty,
+      integrityToken: "t".repeat(size - JSON.stringify(empty).length),
+    });
+  };
+  const tooLarge = { status: 413, body: { error: "body_too_large" } };
+
+  assertEquals(await call("exchange", request(32 * 1024 + 1)), tooLarge);
+
+  // No Content-Length, and no end: only what fits under the limit is read.
+  let pulled = 0;
+  const endless = new ReadableStream({
+    pull(controller) {
+      pulled++;
+      controller.enqueue(new Uint8Array(1024));
+    },
+  });
+  assertEquals(await call("exchange", endless), tooLarge);
+  assert(pulled <= 40, `pulled ${pulled} KiB`);
+
+  assert(db.challenges.has(c), "the challenge is not used");
+  assertEquals([db.calls, google.calls], [[], 0]);
+
+  // The largest accepted body goes through.
+  assertEquals(await call("exchange", request(32 * 1024)), {
+    status: 200,
+    body: TOKEN(1),
+  });
 });

@@ -95,6 +95,8 @@ begin
          'rls on the challenges table';
   assert (select relrowsecurity from pg_class where oid = 'app_check.app_attest_keys'::regclass),
          'rls on the app_attest_keys table';
+  assert (select relrowsecurity from pg_class where oid = 'app_check.request_counts'::regclass),
+         'rls on the request_counts table';
   assert (select provolatile from pg_proc where oid = 'app_check.verified()'::regprocedure) = 's',
          'verified() is stable';
 end
@@ -114,12 +116,14 @@ begin
                             'app_check.store_app_attest_key(bytea, text, bytea)',
                             'app_check.app_attest_key(bytea)',
                             'app_check.update_app_attest_counter(bytea, bigint)',
+                            'app_check.count_request(bytea)',
                             'public.app_check_issue_token(text, text, interval)',
                             'public.app_check_issue_challenge()',
                             'public.app_check_consume_challenge(text)',
                             'public.app_check_store_app_attest_key(bytea, text, bytea)',
                             'public.app_check_app_attest_key(bytea)',
-                            'public.app_check_update_app_attest_counter(bytea, bigint)'] loop
+                            'public.app_check_update_app_attest_counter(bytea, bigint)',
+                            'public.app_check_count_request(bytea)'] loop
     assert has_function_privilege('service_role', fn, 'execute'), 'service_role runs ' || fn;
     foreach who in array array['public', 'anon', 'authenticated'] loop
       assert not has_function_privilege(who, fn, 'execute'), who || ' cannot run ' || fn;
@@ -127,7 +131,8 @@ begin
   end loop;
   foreach who in array array['anon', 'authenticated'] loop
     assert has_function_privilege(who, 'app_check.verified()', 'execute'), who || ' runs verified()';
-    foreach tbl in array array['app_check.tokens', 'app_check.challenges', 'app_check.app_attest_keys'] loop
+    foreach tbl in array array['app_check.tokens', 'app_check.challenges', 'app_check.app_attest_keys',
+                               'app_check.request_counts'] loop
       foreach priv in array array['select', 'insert', 'update', 'delete', 'truncate'] loop
         assert not has_table_privilege(who, tbl, priv), who || ' ' || priv || ' on ' || tbl;
       end loop;
@@ -141,6 +146,8 @@ begin
          'service_role goes through the challenge functions, not the table';
   assert not has_table_privilege('service_role', 'app_check.app_attest_keys', 'select'),
          'service_role goes through the key functions, not the table';
+  assert not has_table_privilege('service_role', 'app_check.request_counts', 'select'),
+         'service_role goes through count_request(), not the table';
 end
 $$;
 
@@ -165,6 +172,9 @@ begin
     perform test.expect_error($q$select * from public.app_check_app_attest_key('\x01')$q$, '42501');
     perform test.expect_error($q$select app_check.update_app_attest_counter('\x01', 1)$q$, '42501');
     perform test.expect_error($q$select public.app_check_update_app_attest_counter('\x01', 1)$q$, '42501');
+    perform test.expect_error('select * from app_check.request_counts', '42501');
+    perform test.expect_error($q$select app_check.count_request('\x01')$q$, '42501');
+    perform test.expect_error($q$select public.app_check_count_request('\x01')$q$, '42501');
   end loop;
   perform test.act_as('postgres');
 end
@@ -400,12 +410,76 @@ begin
 end
 $$;
 
-\echo '== the cleanup job deletes expired tokens and challenges only'
+\echo '== request counts: one per address and minute, a new minute starts again'
+do $$
+declare
+  v_ip    bytea := sha256('address one');
+  v_other bytea := sha256('address two');
+begin
+  perform test.act_as('service_role');
+  assert public.app_check_count_request(v_ip) = 1, 'the first request this minute';
+  assert public.app_check_count_request(v_ip) = 2, 'the second';
+  assert public.app_check_count_request(v_other) = 1, 'another address counts on its own';
+  assert public.app_check_count_request(v_ip) = 3, 'the third';
+  perform test.act_as('postgres');
+  assert (select array_agg(row(minute, requests)::text) from app_check.request_counts where ip_hash = v_ip)
+         = array[row(date_trunc('minute', now()), 3)::text], 'one row: this minute, 3 requests';
+
+  -- The minute is over: the next request starts a new count.
+  update app_check.request_counts set minute = minute - interval '1 minute' where ip_hash = v_ip;
+  perform test.act_as('service_role');
+  assert public.app_check_count_request(v_ip) = 1, 'the first request of the next minute';
+  perform test.act_as('postgres');
+  assert (select count(*) from app_check.request_counts where ip_hash = v_ip) = 2, 'one row per minute';
+end
+$$;
+
+\echo '== two concurrent first requests from one address: 1 and 2, none lost'
+do $$
+declare
+  v_conn  text := format('host=127.0.0.1 dbname=%s user=%s', current_database(), current_user);
+  v_count text := format('select public.app_check_count_request(%L)', sha256('concurrent address'));
+  v_pid   int;
+begin
+  -- Both requests must fall in the same minute.
+  if extract(second from clock_timestamp()) > 55 then
+    perform pg_sleep(60 - extract(second from clock_timestamp()));
+  end if;
+  perform dblink_connect('first', v_conn);
+  perform dblink_connect('second', v_conn);
+  perform dblink_exec('first', 'set role service_role');
+  perform dblink_exec('second', 'set role service_role');
+
+  -- The first inserts this minute's row and holds its transaction open.
+  perform dblink_exec('first', 'begin');
+  assert (select n from dblink('first', v_count) as t(n int)) = 1, 'the first request';
+
+  -- The second conflicts with that row and waits for the first to commit.
+  select pid into v_pid from dblink('second', 'select pg_backend_pid()') as t(pid int);
+  perform dblink_send_query('second', v_count);
+  for i in 1..500 loop
+    exit when cardinality(pg_blocking_pids(v_pid)) > 0;
+    perform pg_sleep(0.01);
+  end loop;
+  assert cardinality(pg_blocking_pids(v_pid)) > 0, 'the second request waits for the first';
+
+  perform dblink_exec('first', 'commit');
+  assert (select n from dblink_get_result('second') as t(n int)) = 2, 'the second request';
+  perform dblink_disconnect('first');
+  perform dblink_disconnect('second');
+end
+$$;
+
+\echo '== the cleanup job deletes expired tokens, challenges and past minutes'' counts only'
 do $$
 declare
   v_valid     text := app_check.issue_token('com.example.app', 'android');
   v_challenge text := app_check.issue_challenge();
 begin
+  perform app_check.count_request(sha256('this minute'));
+  perform app_check.count_request(sha256('an hour ago'));
+  update app_check.request_counts set minute = minute - interval '1 hour'
+   where ip_hash = sha256('an hour ago');
   perform app_check.issue_challenge();
   update app_check.tokens set expires_at = now() - interval '1 second'
    where token_hash <> sha256(convert_to(v_valid, 'UTF8'));
@@ -417,6 +491,10 @@ begin
   assert (select array_agg(challenge_hash) from app_check.challenges)
          = array[sha256(convert_to(v_challenge, 'UTF8'))],
          'only the valid challenge is left';
+  assert not exists (select 1 from app_check.request_counts where minute < date_trunc('minute', now())),
+         'no count of a past minute is left';
+  assert exists (select 1 from app_check.request_counts where ip_hash = sha256('this minute')),
+         'this minute''s count is kept';
 end
 $$;
 
