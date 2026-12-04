@@ -6,7 +6,8 @@
 /// An [AppCheckProvider] turns a server challenge into a platform
 /// attestation: [PlayIntegrityProvider] on Android, [AppAttestProvider] on
 /// iOS. Both bind the attestation to SHA-256(challenge), which is what the
-/// exchange Edge Function checks.
+/// exchange Edge Function checks. [DebugProvider] stands in for them on
+/// emulators, simulators and CI.
 library;
 
 import 'dart:convert';
@@ -179,6 +180,47 @@ class AppAttestProvider implements AppCheckProvider {
 const _invalidKey = '3';
 const _deviceCheckErrorDomain = 'com.apple.devicecheck.error';
 
+/// What [DebugProvider] returns: its debug token, bound to no challenge.
+final class DebugToken extends AppCheckAttestation {
+  /// Creates a debug token result.
+  const DebugToken(this.token);
+
+  /// One of the backend's `APP_CHECK_DEBUG_TOKENS`.
+  final String token;
+}
+
+/// Emulators, simulators and CI, which cannot attest: sends a debug token
+/// listed in the backend's `APP_CHECK_DEBUG_TOKENS` instead. Give it the
+/// token from a `--dart-define`:
+///
+/// ```dart
+/// const debugToken = String.fromEnvironment('APP_CHECK_DEBUG_TOKEN');
+/// // ...
+/// provider: debugToken.isEmpty ? null : DebugProvider(debugToken),
+/// ```
+///
+/// Throws [UnsupportedError] in a release build.
+class DebugProvider implements AppCheckProvider {
+  /// Creates the provider for [token].
+  DebugProvider(this.token) {
+    if (kReleaseMode || debugTreatAsRelease) {
+      throw UnsupportedError('DebugProvider does not run in release builds');
+    }
+  }
+
+  /// Makes [DebugProvider] refuse as in a release build, for tests. It can
+  /// only add the refusal: a release build refuses whatever it says.
+  @visibleForTesting
+  static bool debugTreatAsRelease = false;
+
+  /// The debug token.
+  final String token;
+
+  /// Returns [token]. A debug token binds no challenge: [challenge] is unused.
+  @override
+  Future<DebugToken> attest(Uint8List challenge) async => DebugToken(token);
+}
+
 /// An `http.Client` that adds an App Check token to every request in the
 /// `x-app-check` header. Pass it to `Supabase.initialize(httpClient: ...)`,
 /// and only to Supabase: the token is for this project.
@@ -298,12 +340,15 @@ class SupabaseAppCheck extends http.BaseClient {
     AppCheckProvider provider, {
     bool keyDeleted = false,
   }) async {
-    final challenge = (await _post('challenge')).json['challenge'] as String;
-    final attestation = await provider.attest(utf8.encode(challenge));
+    // A debug token is bound to no challenge, so none is asked for.
+    final challenge = provider is DebugProvider
+        ? null
+        : (await _post('challenge')).json['challenge'] as String;
+    final attestation = await provider.attest(utf8.encode(challenge ?? ''));
     final _Response response;
     try {
       response = await _post('exchange', {
-        'challenge': challenge,
+        'challenge': ?challenge,
         ...switch (attestation) {
           PlayIntegrityToken(:final token) => {
             'platform': 'android',
@@ -318,6 +363,10 @@ class SupabaseAppCheck extends http.BaseClient {
             'platform': 'ios',
             'keyId': keyId,
             'assertion': base64.encode(assertion),
+          },
+          DebugToken(:final token) => {
+            'platform': 'debug',
+            'debugToken': token,
           },
         },
       });
