@@ -89,7 +89,7 @@ create policy "orders need app check" on public.orders
   using ((select app_check.verified()) and user_id = (select auth.uid()));
 ```
 
-Wrap `verified()` in `select` so Postgres runs it once per query instead of once per row. A policy like this refuses every install of a version from before you added `SupabaseAppCheck`: read [Before enforcing](#before-enforcing) before you turn it on for real users.
+Wrap `verified()` in `select` so Postgres runs it once per query instead of once per row. A policy like this refuses every install of a version from before you added `SupabaseAppCheck`: read [Before enforcing](#before-enforcing) before you turn it on for real users. On a table you subscribe to with Realtime Postgres Changes, it also hides every insert and update from subscribers ([Protected surfaces](#protected-surfaces)).
 
 ## Google Cloud and Play Console
 
@@ -174,6 +174,8 @@ create policy "app check" on public.orders as restrictive
   using ((select app_check.verified()));
 ```
 
+A `select` policy that requires `verified()`, this one included, hides every insert and update of the table from Realtime Postgres Changes, which checks policies without request headers ([Protected surfaces](#protected-surfaces)). On a table you subscribe to, require App Check on its writes instead, with `for insert`, `for update` and `for delete` policies.
+
 `verified()` accepts any issued, unexpired token of the project, whatever its `app_id` or `platform`, debug tokens included. Revoke tokens with a delete, for example `delete from app_check.tokens where app_id = 'com.example.app';`, or `where platform = 'debug'` for the [debug provider](#debug-provider)'s. RLS refuses them at once; `requireAppCheck()` can keep accepting one for up to 60 seconds. A device keeps sending a revoked token until its next refresh, within the hour: a refusal from RLS does not tell the client to get a new one.
 
 ### Require App Check in your Edge Functions
@@ -256,7 +258,7 @@ const denied = await requireAppCheck(req, { consume: true });
 if (denied) return denied;
 ```
 
-- **Only where a write is allowed.** `consume()` deletes the token's row, so it works in functions called with POST: `rpc()` as is, and Edge Functions through `requireAppCheck(req, { consume: true })`, which calls `public.app_check_consume()` with POST. It does **not** work in an RLS policy on a `select`, in an `rpc()` with `get: true`, or in a function declared `stable` or `immutable`: PostgREST runs GET requests, and POST calls of such functions, in read-only transactions, where `consume()` fails with `cannot execute DELETE in a read-only transaction` (25006, HTTP 405) instead of answering, and leaves the token as it is. Leave the function you call `volatile`, the default.
+- **Only where a write is allowed.** `consume()` deletes the token's row, so it works in functions called with POST: `rpc()` as is, and Edge Functions through `requireAppCheck(req, { consume: true })`, which calls `public.app_check_consume()` with POST. It does **not** work in a `select` policy on the Data API, in an `rpc()` with `get: true`, or in a function declared `stable` or `immutable`: PostgREST runs GET requests, and POST calls of such functions, in read-only transactions, where `consume()` fails with `cannot execute DELETE in a read-only transaction` (25006, HTTP 405) instead of answering, and leaves the token as it is. Leave the function you call `volatile`, the default.
 - **Once.** `consume()` returns true for an unexpired limited-use token in the request's `x-app-check` header and deletes it in the same statement, so of two concurrent calls with one token only one gets true. It returns false for anything else, a normal token included, which it leaves as it is. `verified()` and the plain `requireAppCheck(req)` refuse limited-use tokens: there, one could be replayed for as long as it lives.
 - **5 minutes.** The exchange issues it after the same attestation as a normal token, with `"limitedUse": true` ([HTTP contract](#http-contract)). Each one costs an attestation and an exchange: a Play Integrity decode from your daily quota, and two requests against the [rate limit](#rate-limit-and-the-play-integrity-quota). Ask for one per sensitive call, not per request.
 - **Refusals.** `requireAppCheck(req, { consume: true })` asks Postgres every time, never its cache, and answers `401 {"error":"limited_use_token_required"}` for a missing, normal, used, expired or unknown token. The client does not resend that request: get a new limited-use token. A 503 may come after Postgres used the token up, so get a new one before you retry.
@@ -350,7 +352,7 @@ Then enforce one table or function at a time, starting with what abuse costs you
 | Storage public URLs, and downloads or uploads through a signed URL | No policy runs: Storage reads them as its superuser. A signed URL is checked when it is created, not when it is used. | [object/index.ts][st-routes] | Keep buckets private, and signed URLs short-lived. |
 | Realtime Broadcast and Presence over the websocket (`realtime.messages` policies) | Not from this package. Realtime keeps only the `x-` headers of the WebSocket upgrade request, not the connect params, read once when the socket connects; `SupabaseAppCheck` never sees the socket, and browsers cannot set WebSocket headers. | [endpoint.ex][rt-xheaders], [user_socket.ex][rt-connect], [authorization.ex][rt-set] | Leave `verified()` out of `realtime.messages` policies. Send through REST broadcast (next row), or an Edge Function with `requireAppCheck()`. |
 | Realtime REST broadcast (`/realtime/v1/api/broadcast`, Dart `httpSend()`) | Yes: all request headers. The Dart client sends it through the `httpClient` you gave `Supabase.initialize`. | [broadcast_single_controller.ex][rt-rest], [batch_broadcast.ex][rt-batch] | |
-| Realtime Postgres Changes | No: Realtime checks each change against the table's policies with only `role` and `request.jwt.claims` set, so a `select` policy that requires `verified()`, including the restrictive one in [RLS policies](#rls-policies), hides every change from every subscriber. | [`realtime.apply_rls`][rt-cdc] | Require App Check on the writes of tables you subscribe to, not on their `select`. |
+| Realtime Postgres Changes | No: Realtime checks each change against the table's policies with only `role` and `request.jwt.claims` set, so a `select` policy that requires `verified()`, including the restrictive one in [RLS policies](#rls-policies), hides every insert and update from every subscriber (deletes are not checked). | [`realtime.apply_rls`][rt-cdc] | Require App Check on the writes of tables you subscribe to, not on their `select`. |
 | Edge Functions (`/functions/v1`) | No RLS: `requireAppCheck()` reads the header in the function. The gateway passes headers on and leaves CORS preflights to the function. | [Supabase docs][docs-fn-cors], [gateway route][gw-fn] | |
 | Auth (`/auth/v1`) | No: Auth never calls `verified()`. | | Auth's own CAPTCHA. |
 
