@@ -6,6 +6,12 @@
 
 const TOKEN_URL = "https://oauth2.googleapis.com/token";
 const SCOPE = "https://www.googleapis.com/auth/playintegrity";
+/**
+ * Per Google call, so a hung call is a plain Error (503), as the database's
+ * calls are, and not the platform's 504 after 150 s. A decode takes well
+ * under a second.
+ */
+const GOOGLE_TIMEOUT_MS = 5_000;
 /** How old `requestDetails.timestampMillis` may be. */
 const MAX_TOKEN_AGE_MS = 5 * 60_000;
 /** Weakest to strongest. */
@@ -94,6 +100,7 @@ async function accessToken(
       grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
       assertion: `${unsigned}.${base64Url(new Uint8Array(signature))}`,
     }),
+    signal: AbortSignal.timeout(GOOGLE_TIMEOUT_MS),
   });
   if (!response.ok) {
     throw new Error(
@@ -126,7 +133,8 @@ export interface DecodeInput {
  * Decodes a token with Google's decodeIntegrityToken API and returns its
  * `tokenPayloadExternal`, to pass to `verifyVerdict`. Throws
  * `PlayIntegrityError("bad_token")` when Google rejects the token (HTTP 400),
- * and a plain `Error` for any other failure (credentials, quota, network).
+ * and a plain `Error` for any other failure (credentials, quota, network, or a
+ * call to Google that takes over 5 seconds).
  */
 export async function decodeIntegrityToken(
   { integrityToken, packageName, serviceAccount, fetch = globalThis.fetch }:
@@ -143,6 +151,8 @@ export async function decodeIntegrityToken(
         "content-type": "application/json",
       },
       body: JSON.stringify({ integrity_token: integrityToken }),
+      // After the access token is awaited above, so each call gets its own 5 s.
+      signal: AbortSignal.timeout(GOOGLE_TIMEOUT_MS),
     },
   );
   if (!response.ok) {
