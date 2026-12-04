@@ -33,6 +33,13 @@ export interface RequireAppCheckOptions {
   fetch?: typeof globalThis.fetch;
   /** For tests: the current time in milliseconds. */
   now?: number;
+  /**
+   * Requires a limited-use token (`getLimitedUseToken()` in the app) and uses
+   * it up through `app_check.consume()`: the same token is refused after
+   * that. Checked in Postgres on every call, never cached. A normal token is
+   * refused, with `limited_use_token_required`.
+   */
+  consume?: boolean;
 }
 
 const deny = (status: 401 | 503, error: string) =>
@@ -41,8 +48,9 @@ const deny = (status: 401 | 503, error: string) =>
 /**
  * Returns `null` when the request's `x-app-check` header holds a valid token.
  * Otherwise returns the response to send: 401 when the token is missing or
- * invalid, 503 when it cannot be checked (the client should keep its token
- * and retry).
+ * invalid (`app_check_required`, or `limited_use_token_required` with
+ * `consume`), 503 when it cannot be checked (the client should keep its
+ * token and retry).
  */
 export async function requireAppCheck(
   req: Request,
@@ -51,18 +59,25 @@ export async function requireAppCheck(
     apiKey,
     fetch = globalThis.fetch,
     now = Date.now(),
+    consume = false,
   }: RequireAppCheckOptions = {},
 ): Promise<Response | null> {
+  // Not app_check_required, which tells the app to drop its normal token.
+  const required = consume
+    ? "limited_use_token_required"
+    : "app_check_required";
   const token = req.headers.get("x-app-check");
-  if (!token) return deny(401, "app_check_required");
+  if (!token) return deny(401, required);
 
   const key = btoa(String.fromCharCode(
     ...new Uint8Array(
       await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token)),
     ),
   ));
-  if ((cache.get(key) ?? 0) > now) return null;
-  cache.delete(key);
+  if (!consume) {
+    if ((cache.get(key) ?? 0) > now) return null;
+    cache.delete(key);
+  }
 
   let valid: unknown;
   try {
@@ -74,10 +89,13 @@ export async function requireAppCheck(
       throw new Error("SUPABASE_URL or the publishable key is not set");
     }
     // PostgREST puts the forwarded x-app-check in request.headers, where
-    // verified() reads it. POST, not GET: a read replica load balancer sends
-    // it to the primary, which has a token the moment it is issued.
+    // verified() and consume() read it. POST, not GET: a read replica load
+    // balancer sends it to the primary, which has a token the moment it is
+    // issued, and consume() needs a read-write transaction.
     const response = await fetch(
-      `${supabaseUrl}/rest/v1/rpc/app_check_verified`,
+      `${supabaseUrl}/rest/v1/rpc/${
+        consume ? "app_check_consume" : "app_check_verified"
+      }`,
       {
         method: "POST",
         headers: {
@@ -99,12 +117,13 @@ export async function requireAppCheck(
     console.error("requireAppCheck: cannot check the token:", error);
     return deny(503, "app_check_unavailable");
   }
-  if (valid === false) return deny(401, "app_check_required");
+  if (valid === false) return deny(401, required);
   if (valid !== true) {
     console.error("requireAppCheck: unexpected answer:", valid);
     return deny(503, "app_check_unavailable");
   }
 
+  if (consume) return null;
   if (cache.size >= CACHE_MAX) cache.delete(cache.keys().next().value!);
   cache.set(key, now + CACHE_TTL_MS);
   return null;

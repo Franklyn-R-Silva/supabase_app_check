@@ -1,8 +1,9 @@
 // Run with tool/test_deno.sh.
 //
 // PostgREST is replaced by a fake fetch that checks the rpc request and
-// answers like public.app_check_verified() for a set of valid tokens. The cache
-// lives in the module, so every test uses its own random tokens.
+// answers like public.app_check_verified() for a set of valid tokens, and like
+// public.app_check_consume() for a set of limited-use ones. The cache lives in
+// the module, so every test uses its own random tokens.
 import { assert, assertEquals } from "jsr:@std/assert@1.0.19";
 import { requireAppCheck } from "./require_app_check.ts";
 
@@ -16,12 +17,18 @@ function fakePostgres(
   answer?: (token: string) => Response | Promise<Response>,
 ) {
   const valid = new Set<string>();
+  const limited = new Set<string>();
+  /** Tokens checked, as "consume <token>" for app_check_consume. */
   const calls: string[] = [];
   const fetch: typeof globalThis.fetch = (input, init) => {
-    assertEquals(
-      String(input),
-      `${SUPABASE_URL}/rest/v1/rpc/app_check_verified`,
-    );
+    const consume =
+      String(input) === `${SUPABASE_URL}/rest/v1/rpc/app_check_consume`;
+    if (!consume) {
+      assertEquals(
+        String(input),
+        `${SUPABASE_URL}/rest/v1/rpc/app_check_verified`,
+      );
+    }
     assertEquals(init?.method, "POST");
     assertEquals(init?.body, "{}");
     assert(init?.signal instanceof AbortSignal, "a timeout");
@@ -31,12 +38,14 @@ function fakePostgres(
     assertEquals(headers.get("authorization"), `Bearer ${KEY}`);
     assertEquals(headers.get("content-type"), "application/json");
     const token = headers.get("x-app-check")!;
-    calls.push(token);
+    calls.push(consume ? `consume ${token}` : token);
     return Promise.resolve(
-      answer ? answer(token) : Response.json(valid.has(token)),
+      answer
+        ? answer(token)
+        : Response.json(consume ? limited.delete(token) : valid.has(token)),
     );
   };
-  const check = (token?: string, now = T) =>
+  const check = (token?: string, now = T, consume = false) =>
     requireAppCheck(
       new Request(`${SUPABASE_URL}/functions/v1/send-email`, {
         method: "POST",
@@ -46,9 +55,9 @@ function fakePostgres(
           ...(token === undefined ? {} : { "x-app-check": token }),
         },
       }),
-      { supabaseUrl: SUPABASE_URL, apiKey: KEY, fetch, now },
+      { supabaseUrl: SUPABASE_URL, apiKey: KEY, fetch, now, consume },
     );
-  return { valid, calls, check };
+  return { valid, limited, calls, check };
 }
 
 async function assertDenied(
@@ -178,4 +187,37 @@ Deno.test("no Supabase URL is 503 without a request", async () => {
   );
   await assertDenied(response, 503, "app_check_unavailable");
   assertEquals(calls, 0);
+});
+
+Deno.test("consume: a limited-use token passes once, asked every time", async () => {
+  const db = fakePostgres();
+  const token = newToken();
+  db.limited.add(token);
+  assertEquals(await db.check(token, T, true), null);
+  await assertDenied(
+    await db.check(token, T + 1_000, true),
+    401,
+    "limited_use_token_required",
+  );
+  assertEquals(db.calls, [`consume ${token}`, `consume ${token}`]);
+});
+
+Deno.test("consume: a normal token is refused, even one in the cache", async () => {
+  const db = fakePostgres();
+  const token = newToken();
+  db.valid.add(token);
+  assertEquals(await db.check(token), null);
+  await assertDenied(
+    await db.check(token, T, true),
+    401,
+    "limited_use_token_required",
+  );
+  await assertDenied(
+    await db.check(undefined, T, true),
+    401,
+    "limited_use_token_required",
+  );
+  assertEquals(db.calls, [token, `consume ${token}`]);
+  assertEquals(await db.check(token), null, "still cached for normal checks");
+  assertEquals(db.calls.length, 2);
 });

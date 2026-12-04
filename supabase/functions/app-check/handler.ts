@@ -1,6 +1,7 @@
 // The app-check Edge Function: hands out single-use challenges and exchanges a
 // Play Integrity token or an App Attest attestation/assertion bound to one (or
-// a debug token, without one) for an App Check token. The HTTP contract is in
+// a debug token, without one) for an App Check token, or a limited-use one
+// for app_check.consume(). The HTTP contract is in
 // the README ("Exchange Edge Function"). The database is reached through the
 // service_role-only public wrappers in supabase/app_check.sql, over PostgREST
 // rpc.
@@ -20,6 +21,8 @@ import {
 
 /** Lifetime of an App Check token, passed to app_check_issue_token. */
 const TOKEN_TTL_SECONDS = 3600;
+/** Lifetime of a limited-use token: it is for one call, made right away. */
+const LIMITED_USE_TTL_SECONDS = 300;
 /** How long to wait for the database before answering 503. */
 const RPC_TIMEOUT_MS = 5_000;
 /** 4x a real App Attest attestation request (about 7.5 KB), the largest body. */
@@ -195,6 +198,9 @@ async function exchange(
   if (["android", "ios", "debug"].includes(platform)) {
     labels.platform = platform;
   }
+  // The app's choice, checked like any exchange; anything but true is normal.
+  const limitedUse = body?.limitedUse === true;
+  const ttl = limitedUse ? LIMITED_USE_TTL_SECONDS : TOKEN_TTL_SECONDS;
 
   const issue = async (
     appId: string,
@@ -209,10 +215,12 @@ async function exchange(
     const token = await rpc(env, fetch, "app_check_issue_token", {
       p_app_id: appId,
       p_platform: platform,
-      p_ttl: `${TOKEN_TTL_SECONDS} seconds`,
+      p_ttl: `${ttl} seconds`,
+      // Only when set, so a database from before it still issues normal ones.
+      ...(limitedUse ? { p_limited_use: true } : {}),
     });
     // From the request's start, so a little before the database's own expiry.
-    const expiresAt = new Date(now.getTime() + TOKEN_TTL_SECONDS * 1000);
+    const expiresAt = new Date(now.getTime() + ttl * 1000);
     return json(200, { token, expiresAt: expiresAt.toISOString() });
   };
 

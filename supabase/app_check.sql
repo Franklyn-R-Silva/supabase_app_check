@@ -22,13 +22,18 @@
 --         and rpc('app_check_update_app_attest_counter') for App Attest keys;
 --       rpc('app_check_issue_token', { p_app_id: 'com.example.app',
 --         p_platform: 'android' }) after verifying it: the token, once; the
---         app sends it in the x-app-check header;
+--         app sends it in the x-app-check header; with p_limited_use: true,
+--         a single-use token for app_check.consume();
 --       rpc('app_check_count_exchange', { p_platform, p_app_version,
 --         p_verdict }) after each exchange, for the metrics.
 --   - Before enforcing: select * from app_check.exchange_metrics (Studio).
 --   - RLS policies require it, wrapped in a select so Postgres runs it once
 --     per query instead of once per row:
 --       create policy ... using ((select app_check.verified()) and ...);
+--   - Sensitive calls require a limited-use token, used up by the call:
+--       if not app_check.consume() then raise ... end if;
+--     in a function called with POST (rpc), never in a GET's RLS policy:
+--     GET requests run read-only, and consume() deletes.
 --   - Revoke: delete from app_check.tokens where app_id = '...';
 --     the debug provider's: delete from app_check.tokens where platform = 'debug';
 --   - With pg_cron, expired tokens and challenges, past minutes' request
@@ -49,16 +54,25 @@ create table if not exists app_check.tokens (
   expires_at timestamptz not null
 );
 
+-- Limited-use tokens: consume() accepts them, once; verified() never does.
+-- An alter, so that running the file again adds it to an existing table.
+alter table app_check.tokens add column if not exists limited_use boolean not null default false;
+
 -- No policies: only the functions below, which run as the owner, touch it.
 alter table app_check.tokens enable row level security;
 revoke all on table app_check.tokens from public, anon, authenticated, service_role;
 
+-- The three-argument version from before p_limited_use: left in place, it
+-- would make every call without p_limited_use ambiguous.
+drop function if exists app_check.issue_token(text, text, interval);
+
 -- Returns a new token, 43 characters of base64url, valid for p_ttl. Only its
 -- hash is stored: this is the only time anyone sees it.
 create or replace function app_check.issue_token(
-  p_app_id   text,
-  p_platform text,
-  p_ttl      interval default interval '1 hour'
+  p_app_id      text,
+  p_platform    text,
+  p_ttl         interval default interval '1 hour',
+  p_limited_use boolean default false
 )
 returns text
 language plpgsql
@@ -82,15 +96,17 @@ begin
     raise exception 'app_check.issue_token: ttl must be positive and at most 7 days' using errcode = '22023';
   end if;
 
-  insert into app_check.tokens (token_hash, app_id, platform, expires_at)
-  values (sha256(convert_to(v_token, 'UTF8')), p_app_id, p_platform, now() + p_ttl);
+  insert into app_check.tokens (token_hash, app_id, platform, expires_at, limited_use)
+  values (sha256(convert_to(v_token, 'UTF8')), p_app_id, p_platform, now() + p_ttl, p_limited_use);
   return v_token;
 end;
 $$;
 
 -- True when the request's x-app-check header holds a token that was issued
--- and has not expired. PostgREST puts the request headers, names lowercased,
--- in request.headers as JSON. Outside a request (SQL editor, cron) it is false.
+-- and has not expired, and is not a limited-use one: that one would be
+-- replayable here for as long as it lives. PostgREST puts the request
+-- headers, names lowercased, in request.headers as JSON. Outside a request
+-- (SQL editor, cron) it is false.
 create or replace function app_check.verified()
 returns boolean
 language plpgsql
@@ -110,7 +126,37 @@ begin
   return v_token is not null and exists (
     select 1 from app_check.tokens
      where token_hash = sha256(convert_to(v_token, 'UTF8'))
+       and not limited_use
        and expires_at > now());
+end;
+$$;
+
+-- True once when the request's x-app-check header holds an unexpired
+-- limited-use token, which it deletes; false for anything else, including
+-- every later call and a normal token (left as it is). The check is the
+-- delete itself, one statement, as in consume_challenge(). A delete needs a
+-- read-write transaction: in a GET request, which PostgREST runs read-only,
+-- it fails with 25006 instead of answering.
+create or replace function app_check.consume()
+returns boolean
+language plpgsql
+volatile
+security definer
+set search_path = ''
+as $$
+declare
+  v_token text;
+begin
+  begin
+    v_token := current_setting('request.headers', true)::jsonb ->> 'x-app-check';
+  exception when data_exception then
+    return false;
+  end;
+  delete from app_check.tokens
+   where token_hash = sha256(convert_to(v_token, 'UTF8'))
+     and limited_use
+     and expires_at > now();
+  return found;
 end;
 $$;
 
@@ -299,8 +345,9 @@ select hour, platform, app_version, verdict, exchanges,
 
 revoke all on table app_check.exchange_metrics from public, anon, authenticated, service_role;
 
-revoke all on function app_check.issue_token(text, text, interval) from public, anon, authenticated;
+revoke all on function app_check.issue_token(text, text, interval, boolean) from public, anon, authenticated;
 revoke all on function app_check.verified() from public, anon, authenticated;
+revoke all on function app_check.consume() from public, anon, authenticated;
 revoke all on function app_check.issue_challenge() from public, anon, authenticated;
 revoke all on function app_check.consume_challenge(text) from public, anon, authenticated;
 revoke all on function app_check.store_app_attest_key(bytea, text, bytea) from public, anon, authenticated;
@@ -308,8 +355,10 @@ revoke all on function app_check.app_attest_key(bytea) from public, anon, authen
 revoke all on function app_check.update_app_attest_counter(bytea, bigint) from public, anon, authenticated;
 revoke all on function app_check.count_request(bytea) from public, anon, authenticated;
 revoke all on function app_check.count_exchange(text, text, text) from public, anon, authenticated;
-grant execute on function app_check.issue_token(text, text, interval) to service_role;
+grant execute on function app_check.issue_token(text, text, interval, boolean) to service_role;
 grant execute on function app_check.verified() to anon, authenticated, service_role;
+-- Like verified(): it can only use up the token the caller sent.
+grant execute on function app_check.consume() to anon, authenticated, service_role;
 grant execute on function app_check.issue_challenge() to service_role;
 grant execute on function app_check.consume_challenge(text) to service_role;
 grant execute on function app_check.store_app_attest_key(bytea, text, bytea) to service_role;
@@ -321,18 +370,22 @@ grant execute on function app_check.count_exchange(text, text, text) to service_
 -- What the Edge Function calls with supabase-js rpc(). The Data API exposes
 -- public, not app_check, so these thin wrappers save a setup step. They run
 -- as the caller (not security definer): even if granted to anon by mistake,
--- the app_check functions above still refuse anon.
+-- the app_check functions above still refuse anon. The three-argument
+-- app_check_issue_token is dropped as app_check.issue_token's is.
+drop function if exists public.app_check_issue_token(text, text, interval);
+
 create or replace function public.app_check_issue_token(
-  p_app_id   text,
-  p_platform text,
-  p_ttl      interval default interval '1 hour'
+  p_app_id      text,
+  p_platform    text,
+  p_ttl         interval default interval '1 hour',
+  p_limited_use boolean default false
 )
 returns text
 language sql
 volatile
 set search_path = ''
 as $$
-  select app_check.issue_token(p_app_id, p_platform, p_ttl)
+  select app_check.issue_token(p_app_id, p_platform, p_ttl, p_limited_use)
 $$;
 
 create or replace function public.app_check_issue_challenge()
@@ -404,7 +457,7 @@ $$;
 
 -- service_role only. Supabase's default privileges grant execute on every new
 -- public function to anon and authenticated; these revokes take that back.
-revoke all on function public.app_check_issue_token(text, text, interval) from public, anon, authenticated;
+revoke all on function public.app_check_issue_token(text, text, interval, boolean) from public, anon, authenticated;
 revoke all on function public.app_check_issue_challenge() from public, anon, authenticated;
 revoke all on function public.app_check_consume_challenge(text) from public, anon, authenticated;
 revoke all on function public.app_check_store_app_attest_key(bytea, text, bytea) from public, anon, authenticated;
@@ -412,7 +465,7 @@ revoke all on function public.app_check_app_attest_key(bytea) from public, anon,
 revoke all on function public.app_check_update_app_attest_counter(bytea, bigint) from public, anon, authenticated;
 revoke all on function public.app_check_count_request(bytea) from public, anon, authenticated;
 revoke all on function public.app_check_count_exchange(text, text, text) from public, anon, authenticated;
-grant execute on function public.app_check_issue_token(text, text, interval) to service_role;
+grant execute on function public.app_check_issue_token(text, text, interval, boolean) to service_role;
 grant execute on function public.app_check_issue_challenge() to service_role;
 grant execute on function public.app_check_consume_challenge(text) to service_role;
 grant execute on function public.app_check_store_app_attest_key(bytea, text, bytea) to service_role;
@@ -453,3 +506,17 @@ $$;
 
 revoke all on function public.app_check_verified() from public;
 grant execute on function public.app_check_verified() to anon, authenticated, service_role;
+
+-- What requireAppCheck(req, { consume: true }) calls: consume() over the Data
+-- API, with POST, so in a read-write transaction. Same grants as consume().
+create or replace function public.app_check_consume()
+returns boolean
+language sql
+volatile
+set search_path = ''
+as $$
+  select app_check.consume()
+$$;
+
+revoke all on function public.app_check_consume() from public;
+grant execute on function public.app_check_consume() to anon, authenticated, service_role;
