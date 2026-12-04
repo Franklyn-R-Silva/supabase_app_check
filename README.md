@@ -21,9 +21,11 @@ Run [`supabase/app_check.sql`](supabase/app_check.sql) in the SQL editor or as a
 | `app_check.store_app_attest_key(key_id, app_id, public_key)` | Stores an attested key with counter 0. A key that is already stored is left as it is (returns false), so its counter never goes back. `service_role` only. |
 | `app_check.app_attest_key(key_id)` | The stored `public_key` and `counter`, or no row. `service_role` only. |
 | `app_check.update_app_attest_counter(key_id, counter)` | Sets the counter only if it is higher than the stored one, in one statement: of two concurrent assertions with the same counter, one gets true. `service_role` only. |
-| `public.app_check_issue_token(p_app_id, p_platform, p_ttl)`, `public.app_check_issue_challenge()`, `public.app_check_consume_challenge(p_challenge)`, `public.app_check_store_app_attest_key(p_key_id, p_app_id, p_public_key)`, `public.app_check_app_attest_key(p_key_id)`, `public.app_check_update_app_attest_counter(p_key_id, p_counter)` | Thin wrappers over the functions above, for the Edge Function. `service_role` only. |
+| `app_check.request_counts` | Requests per client address and minute, for the exchange's [rate limit](#rate-limit-and-the-play-integrity-quota): a keyed hash of the address (never the address itself), the `minute` and its number of `requests`. No access for `anon`, `authenticated` or `service_role`. |
+| `app_check.count_request(ip_hash)` | Counts one request in the current minute and returns that minute's count, this one included. Insert or increment in one statement, so concurrent requests each get their own number. `service_role` only. |
+| `public.app_check_issue_token(p_app_id, p_platform, p_ttl)`, `public.app_check_issue_challenge()`, `public.app_check_consume_challenge(p_challenge)`, `public.app_check_store_app_attest_key(p_key_id, p_app_id, p_public_key)`, `public.app_check_app_attest_key(p_key_id)`, `public.app_check_update_app_attest_counter(p_key_id, p_counter)`, `public.app_check_count_request(p_ip_hash)` | Thin wrappers over the functions above, for the Edge Function. `service_role` only. |
 | `public.app_check_verified()` | `verified()` over the Data API, for [`requireAppCheck()`](#require-app-check-in-your-edge-functions). Same grants as `verified()`: it only says whether the token the caller sent is valid. |
-| `app-check-delete-expired` | An hourly pg_cron job that deletes expired tokens and challenges, scheduled only where pg_cron is enabled. |
+| `app-check-delete-expired` | An hourly pg_cron job that deletes expired tokens and challenges and the request counts of past minutes, scheduled only where pg_cron is enabled. |
 
 The [exchange Edge Function](#exchange-edge-function) calls the `public` wrappers with the service role key over PostgREST rpc (`POST /rest/v1/rpc/<name>`, which is also what supabase-js `rpc()` sends), so the `app_check` schema stays out of the Data API and there is no extra setup step:
 
@@ -108,6 +110,7 @@ Deploy: copy `supabase/functions/app-check` and `supabase/functions/_shared` int
 | `PLAY_INTEGRITY_DEVICE_VERDICT` | Android, optional | The weakest device label accepted: `MEETS_BASIC_INTEGRITY`, `MEETS_DEVICE_INTEGRITY` (default) or `MEETS_STRONG_INTEGRITY`. |
 | `APP_ATTEST_APP_ID` | iOS | `TEAMID.bundle.id`. Also the `app_id` of the tokens and keys. |
 | `APP_ATTEST_ENVIRONMENT` | iOS, optional | `production` (default; TestFlight and the App Store) or `development` (Xcode builds without the production entitlement). |
+| `APP_CHECK_RATE_LIMIT` | Both, optional | Requests per minute from one client address, both routes together. Default `60`. See [Rate limit](#rate-limit-and-the-play-integrity-quota). |
 
 A missing or malformed secret is a 503, and the function's log names the secret.
 
@@ -133,9 +136,29 @@ Both routes are `POST` to `https://<project-ref>.supabase.co/functions/v1/app-ch
 | 400 | `{"error": "bad_request"}` | Not JSON, a missing or empty field, an unknown `platform`, invalid base64, or an iOS body without exactly one of `attestation` and `assertion`. The challenge is not used. |
 | 401 | `{"error": "<reason>"}` | Not trusted, and the challenge is used up. `bad_challenge`: unknown, expired or already used. `unknown_key`: an assertion with a key this backend never stored; attest a new key (`AppAttestProvider.deleteKey()`). `counter_replay`: an assertion counter that is not higher than the stored one. Otherwise the verifier's `reason`: Play Integrity (`bad_token`, `request_hash_mismatch`, `device_not_trusted`, ...) or App Attest (`nonce_mismatch`, `bad_signature`, ...). |
 | 404, 405 | `{"error": "not_found"}`, `{"error": "method_not_allowed"}` | Another path; a method other than `POST`. |
+| 413 | `{"error": "body_too_large"}` | A body over 32 KiB. The challenge is not used. |
+| 429 | `{"error": "rate_limited"}` | Both routes: too many requests from this address this minute. Retry after the `Retry-After` header's seconds (the rest of the minute); the challenge is not used. |
 | 503 | `{"error": "app_check_unavailable"}` | A missing secret, or Google (credentials, quota, outage) or the database failed or took over 5 seconds. Not the device's fault: retry later with a new challenge, and keep the App Attest key. The same answer as `requireAppCheck()`. |
 
-The challenge is consumed before Google or Apple data is checked, and only once. On iOS, the first exchange with a key stores its public key, counter 0 and the app id in `app_check.app_attest_keys`. Later exchanges verify the assertion with that key and then move the counter forward with a conditional update, so of two concurrent assertions with the same counter only one gets a token. Attesting a key that is already stored also gets a token, and the key keeps its counter.
+Every request is first counted against its address ([rate limit](#rate-limit-and-the-play-integrity-quota)). The challenge is consumed before Google or Apple data is checked, and only once. On iOS, the first exchange with a key stores its public key, counter 0 and the app id in `app_check.app_attest_keys`. Later exchanges verify the assertion with that key and then move the counter forward with a conditional update, so of two concurrent assertions with the same counter only one gets a token. Attesting a key that is already stored also gets a token, and the key keeps its counter.
+
+### Rate limit and the Play Integrity quota
+
+Both routes are public by design, and every Android exchange with a valid challenge sends its `integrityToken`, whatever it holds, to Google's `decodeIntegrityToken`, which counts against the app's daily Play Integrity quota. When the quota runs out, Google refuses every decode and genuine Android devices get 503 until the next day. So, before it does anything else:
+
+- **The body is read up to 32 KiB.** The largest real body, an iOS attestation, is about 7.5 KB. Past the limit the function stops reading, whatever `Content-Length` says, and answers 413.
+- **Requests are counted per client address**, both routes together, at most `APP_CHECK_RATE_LIMIT` a minute (default 60). Past it, 429 with `Retry-After`, before a challenge is issued or consumed and before Google is called. If the count cannot be read, the answer is 503, not a free pass.
+
+> [!IMPORTANT]
+> **Where the address comes from.** The function reads `cf-connecting-ip`, which Cloudflare, in front of the Supabase platform, sets to the address the request came from, replacing anything the client sent. Supabase documents that the platform sets it on every request ([Query plans with explain()](https://supabase.com/docs/guides/api/query-plans)), but only for the Data API: **no Supabase document says it reaches Edge Functions.** `x-forwarded-for` is not used: the platform appends the real address to the value the client sent, so its first entry can be forged. Without `cf-connecting-ip` (self-hosted, `supabase functions serve`, or a platform change) the function does not rate-limit at all, verifies as usual, and logs `no cf-connecting-ip header, requests are not rate limited` once per instance: look for that line after you deploy. On a self-hosted project, trust the header only if every request goes through Cloudflare; otherwise a client can set it to anything and pick its own counter.
+
+An IPv6 device can use any address of its /64, so the limit counts the /64. The table stores an HMAC-SHA256 of the address keyed with the service role key, never the address itself (a plain hash of an IPv4 address is reversed by trying all 2^32 of them), and the hourly cleanup job deletes past minutes. Rotating the service role key starts every count again.
+
+**Choosing the limit.** Mobile carriers put many devices behind one IPv4 address (carrier-grade NAT), and the count is per address, not per device. A device needs two requests, a challenge and an exchange, about once an hour (the token's lifetime). The default, 60 requests a minute, is 30 exchanges a minute or 1,800 an hour from one address: the per-IP rate Supabase Auth allows on its token endpoint (150 per 5 minutes, see [Auth rate limits](https://supabase.com/docs/guides/auth/rate-limits)), which your users already refresh their sessions through behind the same NATs. Raise it when the log shows `app-check: 429 rate_limited` for genuine users, for example after a push notification makes many users open the app in the same minute. Lower it if one address floods you.
+
+**What it does not stop.** At the default limit, one address can still spend 30 decodes a minute, 43,200 a day, which is more than the default quota, and an attacker with many addresses spends more. The limit slows one machine down; it does not make the quota safe. There is no limit per device or install id either: before verification, anything that names a device comes from the app, so a script sends a new one with every request.
+
+**Raise the Play Integrity quota.** The default is 10,000 decodes a day per Google Cloud project. To ask for more, link the Cloud project to the app in Play Console and send Google's quota request form, as described in [Increase your daily maximum number of requests](https://developer.android.com/google/play/integrity/setup#increase-daily-max). The app must be on Google Play, and Google can take up to a week. Set a quota alert in Google Cloud Console so you hear about it before your users do.
 
 Tests: `tool/test_deno.sh` runs the handler against a fake PostgREST and Google, with real App Attest attestations.
 

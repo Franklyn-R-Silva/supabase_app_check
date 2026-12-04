@@ -12,6 +12,8 @@
 --   - The app-check Edge Function (service_role) calls the public wrappers at
 --     the end of this file through PostgREST rpc (POST /rest/v1/rpc/<name>),
 --     so the app_check schema does not have to be exposed in the Data API:
+--       rpc('app_check_count_request', { p_ip_hash }) first, on every request:
+--         how many the client's address made this minute, for the rate limit;
 --       rpc('app_check_issue_challenge') before the attestation: a challenge
 --         the app embeds in it;
 --       rpc('app_check_consume_challenge', { p_challenge }) with the
@@ -25,10 +27,11 @@
 --     per query instead of once per row:
 --       create policy ... using ((select app_check.verified()) and ...);
 --   - Revoke: delete from app_check.tokens where app_id = '...';
---   - With pg_cron, expired tokens and challenges are deleted every hour.
---     Without it, verified() and consume_challenge() still refuse them; run
---     the deletes in the 'app-check-delete-expired' job below on your own
---     schedule.
+--   - With pg_cron, expired tokens and challenges and past minutes' request
+--     counts are deleted every hour. Without it, verified() and
+--     consume_challenge() still refuse expired rows and old counts are never
+--     read again, but nothing deletes them: run the deletes in the
+--     'app-check-delete-expired' job below on your own schedule.
 
 create schema if not exists app_check;
 grant usage on schema app_check to anon, authenticated, service_role;
@@ -220,6 +223,35 @@ begin
 end;
 $$;
 
+-- Requests per client address and minute, for the exchange's rate limit.
+-- ip_hash is a keyed hash computed by the function: the address itself is
+-- never stored. No policies and no grants, as for tokens.
+create table if not exists app_check.request_counts (
+  ip_hash  bytea not null,
+  minute   timestamptz not null,
+  requests integer not null default 1,
+  primary key (ip_hash, minute)
+);
+
+alter table app_check.request_counts enable row level security;
+revoke all on table app_check.request_counts from public, anon, authenticated, service_role;
+
+-- Counts one request from p_ip_hash in the current minute and returns how many
+-- it made in that minute, this one included. Counting and reading is one
+-- statement: concurrent requests from one address each get their own number.
+create or replace function app_check.count_request(p_ip_hash bytea)
+returns integer
+language sql
+volatile
+security definer
+set search_path = ''
+as $$
+  insert into app_check.request_counts as c (ip_hash, minute)
+  values (p_ip_hash, date_trunc('minute', now()))
+  on conflict (ip_hash, minute) do update set requests = c.requests + 1
+  returning c.requests
+$$;
+
 revoke all on function app_check.issue_token(text, text, interval) from public, anon, authenticated;
 revoke all on function app_check.verified() from public, anon, authenticated;
 revoke all on function app_check.issue_challenge() from public, anon, authenticated;
@@ -227,6 +259,7 @@ revoke all on function app_check.consume_challenge(text) from public, anon, auth
 revoke all on function app_check.store_app_attest_key(bytea, text, bytea) from public, anon, authenticated;
 revoke all on function app_check.app_attest_key(bytea) from public, anon, authenticated;
 revoke all on function app_check.update_app_attest_counter(bytea, bigint) from public, anon, authenticated;
+revoke all on function app_check.count_request(bytea) from public, anon, authenticated;
 grant execute on function app_check.issue_token(text, text, interval) to service_role;
 grant execute on function app_check.verified() to anon, authenticated, service_role;
 grant execute on function app_check.issue_challenge() to service_role;
@@ -234,6 +267,7 @@ grant execute on function app_check.consume_challenge(text) to service_role;
 grant execute on function app_check.store_app_attest_key(bytea, text, bytea) to service_role;
 grant execute on function app_check.app_attest_key(bytea) to service_role;
 grant execute on function app_check.update_app_attest_counter(bytea, bigint) to service_role;
+grant execute on function app_check.count_request(bytea) to service_role;
 
 -- What the Edge Function calls with supabase-js rpc(). The Data API exposes
 -- public, not app_check, so these thin wrappers save a setup step. They run
@@ -301,6 +335,15 @@ as $$
   select app_check.update_app_attest_counter(p_key_id, p_counter)
 $$;
 
+create or replace function public.app_check_count_request(p_ip_hash bytea)
+returns integer
+language sql
+volatile
+set search_path = ''
+as $$
+  select app_check.count_request(p_ip_hash)
+$$;
+
 -- service_role only. Supabase's default privileges grant execute on every new
 -- public function to anon and authenticated; these revokes take that back.
 revoke all on function public.app_check_issue_token(text, text, interval) from public, anon, authenticated;
@@ -309,12 +352,14 @@ revoke all on function public.app_check_consume_challenge(text) from public, ano
 revoke all on function public.app_check_store_app_attest_key(bytea, text, bytea) from public, anon, authenticated;
 revoke all on function public.app_check_app_attest_key(bytea) from public, anon, authenticated;
 revoke all on function public.app_check_update_app_attest_counter(bytea, bigint) from public, anon, authenticated;
+revoke all on function public.app_check_count_request(bytea) from public, anon, authenticated;
 grant execute on function public.app_check_issue_token(text, text, interval) to service_role;
 grant execute on function public.app_check_issue_challenge() to service_role;
 grant execute on function public.app_check_consume_challenge(text) to service_role;
 grant execute on function public.app_check_store_app_attest_key(bytea, text, bytea) to service_role;
 grant execute on function public.app_check_app_attest_key(bytea) to service_role;
 grant execute on function public.app_check_update_app_attest_counter(bytea, bigint) to service_role;
+grant execute on function public.app_check_count_request(bytea) to service_role;
 
 -- Scheduled only where pg_cron is installed, so the file loads without it.
 -- Same name, same job: running the file again updates it.
@@ -323,7 +368,8 @@ begin
   if to_regprocedure('cron.schedule(text, text, text)') is not null then
     perform cron.schedule('app-check-delete-expired', '0 * * * *',
                           'delete from app_check.tokens where expires_at < now(); '
-                          'delete from app_check.challenges where expires_at < now()');
+                          'delete from app_check.challenges where expires_at < now(); '
+                          'delete from app_check.request_counts where minute < date_trunc(''minute'', now())');
   end if;
 end
 $$;

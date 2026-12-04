@@ -21,6 +21,13 @@ import {
 const TOKEN_TTL_SECONDS = 3600;
 /** How long to wait for the database before answering 503. */
 const RPC_TIMEOUT_MS = 5_000;
+/** 4x a real App Attest attestation request (about 7.5 KB), the largest body. */
+const MAX_BODY_BYTES = 32 * 1024;
+/** Requests per minute from one address, both routes together: 30 exchanges,
+ * the per-IP rate Supabase Auth allows for token refreshes. */
+const DEFAULT_RATE_LIMIT = 60;
+
+let warnedNoClientIp = false;
 
 export interface Deps {
   /** Reads a secret. Defaults to `Deno.env.get`. */
@@ -31,9 +38,14 @@ export interface Deps {
   now?: Date;
 }
 
-/** The client's fault: 400 for a malformed request, 401 for an untrusted one. */
+/** The client's fault: 400 for a malformed request, 401 for an untrusted
+ * one, 413 for a body too large, 429 past the rate limit. */
 class Refusal extends Error {
-  constructor(readonly status: 400 | 401, readonly reason: string) {
+  constructor(
+    readonly status: 400 | 401 | 413 | 429,
+    readonly reason: string,
+    readonly retryAfter?: number,
+  ) {
     super(reason);
   }
 }
@@ -71,6 +83,7 @@ export async function handle(
   if (req.method !== "POST") return json(405, { error: "method_not_allowed" });
 
   try {
+    await rateLimit(req, env, fetch, now);
     if (route === "challenge") {
       const challenge = await rpc(env, fetch, "app_check_issue_challenge", {});
       return json(200, { challenge });
@@ -83,7 +96,12 @@ export async function handle(
         : error;
     if (refusal instanceof Refusal) {
       console.warn(`app-check: ${refusal.status} ${refusal.reason}`);
-      return json(refusal.status, { error: refusal.reason });
+      return Response.json({ error: refusal.reason }, {
+        status: refusal.status,
+        headers: refusal.retryAfter
+          ? { "retry-after": String(refusal.retryAfter) }
+          : {},
+      });
     }
     // Misconfiguration, Google or the database: never the device's fault.
     // Same answer as requireAppCheck(): keep your state and retry later.
@@ -98,7 +116,7 @@ async function exchange(
   fetch: typeof globalThis.fetch,
   now: Date,
 ): Promise<Response> {
-  const body = await req.json().catch(() => undefined);
+  const body = await readJson(req);
   const field = (name: string): string | undefined => {
     const value = body?.[name];
     return typeof value === "string" && value !== "" ? value : undefined;
@@ -215,6 +233,86 @@ async function exchange(
     default:
       throw new Refusal(400, "bad_request");
   }
+}
+
+/** The JSON body, or undefined if it is not JSON. Reads at most
+ * MAX_BODY_BYTES, whatever Content-Length says, then refuses with 413. */
+async function readJson(
+  req: Request,
+): Promise<Record<string, unknown> | undefined> {
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for await (const chunk of req.body ?? []) {
+    size += chunk.length;
+    if (size > MAX_BODY_BYTES) throw new Refusal(413, "body_too_large");
+    chunks.push(chunk);
+  }
+  try {
+    return JSON.parse(await new Blob(chunks).text());
+  } catch {
+    return undefined;
+  }
+}
+
+/** Counts the request against the client's address; 429 past the limit. */
+async function rateLimit(
+  req: Request,
+  env: (name: string) => string | undefined,
+  fetch: typeof globalThis.fetch,
+  now: Date,
+): Promise<void> {
+  // Cloudflare, in front of the Supabase platform, sets it to the address the
+  // request came from, replacing what the client sent (documented for the
+  // Data API, not for Edge Functions: see the README). Not x-forwarded-for:
+  // the client's own value comes first in it.
+  const ip = req.headers.get("cf-connecting-ip");
+  if (!ip) {
+    // Self-hosted or local: no address to trust, so no limit. Verification
+    // is unchanged.
+    if (!warnedNoClientIp) {
+      console.warn(
+        "app-check: no cf-connecting-ip header, requests are not rate limited",
+      );
+      warnedNoClientIp = true;
+    }
+    return;
+  }
+  const limit = Number(env("APP_CHECK_RATE_LIMIT") || DEFAULT_RATE_LIMIT);
+  if (!Number.isInteger(limit) || limit < 1) {
+    throw new Error(
+      "APP_CHECK_RATE_LIMIT must be a whole number of requests per minute, 1 or more",
+    );
+  }
+  // Keyed: a plain hash of one of the 2^32 IPv4 addresses is easy to reverse.
+  const key = await crypto.subtle.importKey(
+    "raw",
+    utf8(secret(env, "SUPABASE_SERVICE_ROLE_KEY")),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const ipHash = await crypto.subtle.sign("HMAC", key, utf8(subnet(ip)));
+  const count = await rpc(env, fetch, "app_check_count_request", {
+    p_ip_hash: bytea(new Uint8Array(ipHash)),
+  });
+  if ((count as number) > limit) {
+    // Until the minute the database counts in is over, by this clock.
+    throw new Refusal(429, "rate_limited", 60 - now.getUTCSeconds());
+  }
+}
+
+/** What the rate limit counts: an IPv6 client can use any address in its
+ * /64, so the /64; an IPv4 address as it is. */
+function subnet(ip: string): string {
+  // IPv4, also when written as IPv4-mapped IPv6 (::ffff:192.0.2.1).
+  if (ip.includes(".")) return ip.slice(ip.lastIndexOf(":") + 1);
+  const [head, tail] = ip.split("::").map((part) =>
+    part ? part.split(":") : []
+  );
+  const groups = tail
+    ? [...head, ...Array(8 - head.length - tail.length).fill("0"), ...tail]
+    : head;
+  return groups.slice(0, 4).map((g) => parseInt(g, 16).toString(16)).join(":");
 }
 
 function secret(
