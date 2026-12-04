@@ -294,6 +294,29 @@ void main() {
     });
   });
 
+  group('DebugProvider', () {
+    tearDown(() => DebugProvider.debugTreatAsRelease = false);
+
+    clockTest('exchanges the debug token, without a challenge', () async {
+      final backend = FakeBackend();
+
+      await appCheck(backend, DebugProvider('debug-token')).get(todos);
+
+      expect(backend.challenges, isEmpty);
+      expect(jsonDecode(backend.exchanges.single.body), {
+        'platform': 'debug',
+        'debugToken': 'debug-token',
+      });
+      expect(headers(backend.appRequests), ['token-1']);
+    });
+
+    test('refuses to run in a release build', () {
+      DebugProvider.debugTreatAsRelease = true;
+
+      expect(() => DebugProvider('debug-token'), throwsUnsupportedError);
+    });
+  });
+
   group('SupabaseAppCheck', () {
     setUp(() => now = DateTime.utc(2026, 12, 4, 12));
 

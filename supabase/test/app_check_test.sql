@@ -274,6 +274,30 @@ begin
 end
 $$;
 
+\echo '== the debug platform: a token verified() accepts, revoked by platform'
+do $$
+declare
+  v_token text;
+begin
+  perform test.act_as('service_role');
+  v_token := public.app_check_issue_token('debug', 'debug');
+  perform test.act_as('postgres');
+  assert (select count(*) from app_check.tokens
+           where token_hash = sha256(convert_to(v_token, 'UTF8'))
+             and app_id = 'debug' and platform = 'debug') = 1,
+         'one debug row';
+
+  perform test.act_as('anon', test.headers(v_token));
+  assert app_check.verified(), 'a debug token is accepted';
+  perform test.act_as('postgres');
+
+  delete from app_check.tokens where platform = 'debug';
+  perform test.act_as('anon', test.headers(v_token));
+  assert not app_check.verified(), 'deleting the debug platform revokes it';
+  perform test.act_as('postgres');
+end
+$$;
+
 \echo '== challenges: stored hashed, valid 5 minutes, accepted exactly once'
 do $$
 declare

@@ -27,6 +27,7 @@
 --     per query instead of once per row:
 --       create policy ... using ((select app_check.verified()) and ...);
 --   - Revoke: delete from app_check.tokens where app_id = '...';
+--     the debug provider's: delete from app_check.tokens where platform = 'debug';
 --   - With pg_cron, expired tokens and challenges and past minutes' request
 --     counts are deleted every hour. Without it, verified() and
 --     consume_challenge() still refuse expired rows and old counts are never
@@ -69,7 +70,8 @@ begin
   if coalesce(p_app_id, '') = '' then
     raise exception 'app_check.issue_token: app_id is required' using errcode = '22023';
   end if;
-  if p_platform is null or p_platform not in ('android', 'ios') then
+  -- 'debug': exchanged for an APP_CHECK_DEBUG_TOKENS entry, app_id 'debug'.
+  if p_platform is null or p_platform not in ('android', 'ios', 'debug') then
     raise exception 'app_check.issue_token: unsupported platform' using errcode = '22023';
   end if;
   if p_ttl is null or p_ttl <= interval '0' or p_ttl > interval '7 days' then

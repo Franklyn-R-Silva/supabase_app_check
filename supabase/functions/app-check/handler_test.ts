@@ -87,6 +87,8 @@ function backend(env = ENV, now = NOW) {
     calls: [] as string[],
     /** rpc names that fail with HTTP 500. */
     down: new Set<string>(),
+    /** rpc names answered with this body instead. */
+    fixed: new Map<string, unknown>(),
   };
   const google = { calls: 0, status: 200, payload: undefined as unknown };
 
@@ -112,6 +114,7 @@ function backend(env = ENV, now = NOW) {
     const args = JSON.parse(String(init?.body));
     db.calls.push(fn);
     if (db.down.has(fn)) return new Response("down", { status: 500 });
+    if (db.fixed.has(fn)) return Response.json(db.fixed.get(fn));
 
     const key = db.keys.get(args.p_key_id);
     switch (fn) {
@@ -423,6 +426,129 @@ Deno.test("ios: an assertion for another challenge or an unknown key is 401", as
   assertEquals([db.keys.get(bytea(keyId))!.counter, db.tokens.length], [0, 0]);
 });
 
+// --- debug --------------------------------------------------------------------
+
+const DEBUG_TOKEN = "0f6a3c2e-6b1d-4c8e-9a57-3e2d1f0b9c84"; // uuidgen
+const OTHER_DEBUG_TOKEN = "q8Jx2mV0bT6nR4sW1yZ7cA3dF5gH9kL0pN2uE4iO6r8="; // openssl rand -base64 32
+const debugEnv = (tokens?: string) => ({
+  ...ENV,
+  APP_CHECK_DEBUG_TOKENS: tokens,
+});
+const debug = (debugToken: unknown) => ({ platform: "debug", debugToken });
+
+Deno.test("debug: a listed token gets a debug token, without a challenge", async () => {
+  const { db, call } = backend(
+    debugEnv(` ${OTHER_DEBUG_TOKEN} , ${DEBUG_TOKEN},`),
+  );
+  for (const token of [DEBUG_TOKEN, OTHER_DEBUG_TOKEN]) {
+    assertEquals((await call("exchange", debug(token))).status, 200);
+  }
+  assertEquals(db.tokens, [
+    { p_app_id: "debug", p_platform: "debug", p_ttl: "3600 seconds" },
+    { p_app_id: "debug", p_platform: "debug", p_ttl: "3600 seconds" },
+  ]);
+  assertEquals(db.calls, ["app_check_issue_token", "app_check_issue_token"]);
+});
+
+Deno.test("debug: compared by HMAC verify(), in constant time, never as strings", async () => {
+  const verified: { algorithm: unknown; mac: number; data: unknown }[] = [];
+  const original = crypto.subtle.verify;
+  crypto.subtle.verify = (algorithm, key, signature, data) => {
+    verified.push({ algorithm, mac: signature.byteLength, data });
+    return original.call(crypto.subtle, algorithm, key, signature, data);
+  };
+  const { call } = backend(debugEnv(`${OTHER_DEBUG_TOKEN},${DEBUG_TOKEN}`));
+  try {
+    assertEquals((await call("exchange", debug(DEBUG_TOKEN))).status, 200);
+    assertEquals((await call("exchange", debug("x".repeat(36)))).status, 401);
+  } finally {
+    crypto.subtle.verify = original;
+  }
+  // The token against each entry's 32-byte MAC, until one matches.
+  assertEquals(verified, [
+    { algorithm: "HMAC", mac: 32, data: utf8(DEBUG_TOKEN) },
+    { algorithm: "HMAC", mac: 32, data: utf8(DEBUG_TOKEN) },
+    { algorithm: "HMAC", mac: 32, data: utf8("x".repeat(36)) },
+    { algorithm: "HMAC", mac: 32, data: utf8("x".repeat(36)) },
+  ]);
+});
+
+Deno.test("debug: an unlisted token is 401 unknown_debug_token, not logged", async () => {
+  const { db, call } = backend(debugEnv(DEBUG_TOKEN));
+  logs.length = 0;
+  for (
+    const token of [
+      OTHER_DEBUG_TOKEN,
+      DEBUG_TOKEN.slice(0, -1) + "5", // the last character differs
+      DEBUG_TOKEN.slice(0, -1), // a prefix
+      `${DEBUG_TOKEN}0`,
+      DEBUG_TOKEN.toUpperCase(),
+      ` ${DEBUG_TOKEN}`,
+    ]
+  ) {
+    assertEquals(await call("exchange", debug(token)), {
+      status: 401,
+      body: { error: "unknown_debug_token" },
+    }, token);
+    assert(!logs.some((line) => line.includes(token.trim())), "token logged");
+  }
+  assertEquals([db.calls, db.tokens], [[], []]);
+  assert(logs.includes("app-check: 401 unknown_debug_token"));
+});
+
+Deno.test("debug: without APP_CHECK_DEBUG_TOKENS it is off, 401 debug_disabled", async () => {
+  for (const tokens of [undefined, "", " , "]) {
+    const { db, call } = backend(debugEnv(tokens));
+    assertEquals(await call("exchange", debug(DEBUG_TOKEN)), {
+      status: 401,
+      body: { error: "debug_disabled" },
+    }, JSON.stringify(tokens));
+    assertEquals(db.calls, []);
+  }
+});
+
+Deno.test("debug: an entry under 32 characters is a 503 that names its position, not its value", async () => {
+  const { db, google, challenge, call } = backend(
+    debugEnv(`${DEBUG_TOKEN}, s3cr3t-but-short`),
+  );
+  logs.length = 0;
+  // Even for a listed token: the whole list is misconfigured.
+  assertEquals(await call("exchange", debug(DEBUG_TOKEN)), unavailable);
+  assert(logs.some((line) => line.includes("APP_CHECK_DEBUG_TOKENS entry 2")));
+  assert(!logs.some((line) => line.includes("s3cr3t")), "secret logged");
+  assertEquals(db.tokens, []);
+
+  // Android and iOS are not affected.
+  const c = challenge();
+  google.payload = verdict(c);
+  assertEquals(
+    (await call("exchange", {
+      platform: "android",
+      challenge: c,
+      integrityToken: "t",
+    })).status,
+    200,
+  );
+});
+
+Deno.test("debug: the rate limit applies", async () => {
+  const { db, call } = backend({
+    ...debugEnv(DEBUG_TOKEN),
+    APP_CHECK_RATE_LIMIT: "1",
+  });
+  const exchange = () => call("exchange", debug(DEBUG_TOKEN), "POST", IP);
+  assertEquals((await exchange()).status, 200);
+  assertEquals(await exchange(), {
+    status: 429,
+    body: { error: "rate_limited" },
+  });
+  assertEquals(db.calls, [
+    "app_check_count_request",
+    "app_check_issue_token",
+    "app_check_count_request",
+  ]);
+});
+
 // --- both platforms -----------------------------------------------------------
 
 Deno.test("an unknown, used or expired challenge is 401 before Google or Apple", async () => {
@@ -462,6 +588,9 @@ Deno.test("a malformed request is 400 and leaves the challenge unused", async ()
       { ...ios, attestation: "AAAA", assertion: "AAAA" },
       { ...ios, assertion: "not base64!" },
       { ...ios, keyId: "s_134MbeEEZDZKCvOTf-jZgNhpoDwdXZ8cKfTym8FUg" }, // base64url
+      { platform: "debug", challenge: c },
+      { platform: "debug", debugToken: 42 },
+      { platform: "debug", debugToken: "" },
     ]
   ) {
     assertEquals(await call("exchange", body), {
@@ -698,6 +827,20 @@ Deno.test("the rate limit failing is a 503, not a way around it", async () => {
     "app_check_count_request",
     "app_check_count_request",
   ], 0]);
+});
+
+Deno.test("a count that is not a number is a 503, not a way around the limit", async () => {
+  for (const answer of [null, "1", [], {}]) {
+    const { db, call } = backend();
+    db.fixed.set("app_check_count_request", answer);
+    assertEquals(
+      await call("challenge", undefined, "POST", IP),
+      unavailable,
+      JSON.stringify(answer),
+    );
+    assertEquals(db.calls, ["app_check_count_request"]);
+    assertEquals(db.challenges.size, 0);
+  }
 });
 
 Deno.test("an invalid APP_CHECK_RATE_LIMIT is a 503 that names it", async () => {

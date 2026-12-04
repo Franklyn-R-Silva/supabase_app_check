@@ -1,8 +1,9 @@
 // The app-check Edge Function: hands out single-use challenges and exchanges a
-// Play Integrity token or an App Attest attestation/assertion bound to one for
-// an App Check token. The HTTP contract is in the README ("Exchange Edge
-// Function"). The database is reached through the service_role-only public
-// wrappers in supabase/app_check.sql, over PostgREST rpc.
+// Play Integrity token or an App Attest attestation/assertion bound to one (or
+// a debug token, without one) for an App Check token. The HTTP contract is in
+// the README ("Exchange Edge Function"). The database is reached through the
+// service_role-only public wrappers in supabase/app_check.sql, over PostgREST
+// rpc.
 import {
   decodeIntegrityToken,
   DEVICE_VERDICTS,
@@ -26,6 +27,10 @@ const MAX_BODY_BYTES = 32 * 1024;
 /** Requests per minute from one address, both routes together: 30 exchanges,
  * the per-IP rate Supabase Auth allows for token refreshes. */
 const DEFAULT_RATE_LIMIT = 60;
+/** Shortest APP_CHECK_DEBUG_TOKENS entry: 128 random bits in hex (`openssl
+ * rand -hex 16`). uuidgen gives 36 characters, `openssl rand -base64 32` 44;
+ * anything shorter is likely typed by hand, and guessable. */
+const MIN_DEBUG_TOKEN_LENGTH = 32;
 
 let warnedNoClientIp = false;
 
@@ -131,6 +136,29 @@ async function exchange(
       throw new Refusal(400, "bad_request");
     }
   };
+  const issue = async (
+    appId: string,
+    platform: "android" | "ios" | "debug",
+  ) => {
+    const token = await rpc(env, fetch, "app_check_issue_token", {
+      p_app_id: appId,
+      p_platform: platform,
+      p_ttl: `${TOKEN_TTL_SECONDS} seconds`,
+    });
+    // From the request's start, so a little before the database's own expiry.
+    const expiresAt = new Date(now.getTime() + TOKEN_TTL_SECONDS * 1000);
+    return json(200, { token, expiresAt: expiresAt.toISOString() });
+  };
+
+  // No challenge: it stops a captured attestation from being replayed, and a
+  // debug token is a secret its holder can send any number of times anyway.
+  if (field("platform") === "debug") {
+    const debugToken = field("debugToken");
+    if (!debugToken) throw new Refusal(400, "bad_request");
+    await checkDebugToken(env, debugToken);
+    return await issue("debug", "debug");
+  }
+
   const challenge = field("challenge");
   if (!challenge) throw new Refusal(400, "bad_request");
 
@@ -140,16 +168,6 @@ async function exchange(
       p_challenge: challenge,
     });
     if (ok !== true) throw new Refusal(401, "bad_challenge");
-  };
-  const issue = async (appId: string, platform: "android" | "ios") => {
-    const token = await rpc(env, fetch, "app_check_issue_token", {
-      p_app_id: appId,
-      p_platform: platform,
-      p_ttl: `${TOKEN_TTL_SECONDS} seconds`,
-    });
-    // From the request's start, so a little before the database's own expiry.
-    const expiresAt = new Date(now.getTime() + TOKEN_TTL_SECONDS * 1000);
-    return json(200, { token, expiresAt: expiresAt.toISOString() });
   };
 
   switch (field("platform")) {
@@ -295,7 +313,13 @@ async function rateLimit(
   const count = await rpc(env, fetch, "app_check_count_request", {
     p_ip_hash: bytea(new Uint8Array(ipHash)),
   });
-  if ((count as number) > limit) {
+  // null > limit is false: anything but a number must fail closed, as a 503.
+  if (typeof count !== "number") {
+    throw new Error(
+      `app_check_count_request returned ${JSON.stringify(count)}`,
+    );
+  }
+  if (count > limit) {
     // Until the minute the database counts in is over, by this clock.
     throw new Refusal(429, "rate_limited", 60 - now.getUTCSeconds());
   }
@@ -313,6 +337,37 @@ function subnet(ip: string): string {
     ? [...head, ...Array(8 - head.length - tail.length).fill("0"), ...tail]
     : head;
   return groups.slice(0, 4).map((g) => parseInt(g, 16).toString(16)).join(":");
+}
+
+/** Refuses unless `token` is one of the comma-separated APP_CHECK_DEBUG_TOKENS;
+ * none set means debug is off. Never compared as strings: verify() checks the
+ * token against each entry's HMAC-SHA256 under a key made for this call. It
+ * compares in constant time, and a MAC under a key nobody else has would leak
+ * nothing through timing anyway (the "double HMAC" comparison). */
+async function checkDebugToken(
+  env: (name: string) => string | undefined,
+  token: string,
+): Promise<void> {
+  const entries = (env("APP_CHECK_DEBUG_TOKENS") ?? "").split(",")
+    .map((entry) => entry.trim()).filter(Boolean);
+  if (entries.length === 0) throw new Refusal(401, "debug_disabled");
+  const short = entries.findIndex((e) => e.length < MIN_DEBUG_TOKEN_LENGTH);
+  if (short !== -1) {
+    // Its position, never its value: the log must not leak a token.
+    throw new Error(
+      `APP_CHECK_DEBUG_TOKENS entry ${short + 1} is too short`,
+    );
+  }
+  const key = await crypto.subtle.generateKey(
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign", "verify"],
+  );
+  for (const entry of entries) {
+    const mac = await crypto.subtle.sign("HMAC", key, utf8(entry));
+    if (await crypto.subtle.verify("HMAC", key, mac, utf8(token))) return;
+  }
+  throw new Refusal(401, "unknown_debug_token");
 }
 
 function secret(

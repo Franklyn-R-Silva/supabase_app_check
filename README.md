@@ -11,7 +11,7 @@ Run [`supabase/app_check.sql`](supabase/app_check.sql) in the SQL editor or as a
 | Object | What it is |
 | --- | --- |
 | `app_check` schema | Holds everything below. |
-| `app_check.tokens` | Issued tokens: the sha256 of each token, `app_id`, `platform` (`android` or `ios`), `created_at`, `expires_at`. No access for `anon`, `authenticated` or `service_role`. |
+| `app_check.tokens` | Issued tokens: the sha256 of each token, `app_id`, `platform` (`android`, `ios` or `debug`), `created_at`, `expires_at`. No access for `anon`, `authenticated` or `service_role`. |
 | `app_check.issue_token(app_id, platform, ttl default '1 hour')` | Stores a new token and returns it, the only time it is visible. `service_role` only, for the Edge Function. |
 | `app_check.verified()` | `stable`, returns true when the request's `x-app-check` header holds a token that was issued and has not expired. `anon` and `authenticated` can call it. |
 | `app_check.challenges` | Single-use challenges: the sha256 of each one and `expires_at`. No access for `anon`, `authenticated` or `service_role`. |
@@ -51,7 +51,7 @@ create policy "orders need app check" on public.orders
   using ((select app_check.verified()) and user_id = (select auth.uid()));
 ```
 
-Revoke tokens with a delete, for example `delete from app_check.tokens where app_id = 'com.example.app';`. Deleting a row of `app_check.app_attest_keys` makes that device attest a new key.
+Revoke tokens with a delete, for example `delete from app_check.tokens where app_id = 'com.example.app';`, or `where platform = 'debug'` for the [debug provider](#debug-provider)'s. Deleting a row of `app_check.app_attest_keys` makes that device attest a new key.
 
 Tests: `tool/test_sql.sh` runs [`supabase/test/app_check_test.sql`](supabase/test/app_check_test.sql) on a throwaway `postgres:17-alpine` container (needs Docker).
 
@@ -110,6 +110,7 @@ Deploy: copy `supabase/functions/app-check` and `supabase/functions/_shared` int
 | `PLAY_INTEGRITY_DEVICE_VERDICT` | Android, optional | The weakest device label accepted: `MEETS_BASIC_INTEGRITY`, `MEETS_DEVICE_INTEGRITY` (default) or `MEETS_STRONG_INTEGRITY`. |
 | `APP_ATTEST_APP_ID` | iOS | `TEAMID.bundle.id`. Also the `app_id` of the tokens and keys. |
 | `APP_ATTEST_ENVIRONMENT` | iOS, optional | `production` (default; TestFlight and the App Store) or `development` (Xcode builds without the production entitlement). |
+| `APP_CHECK_DEBUG_TOKENS` | Debug, optional | Comma-separated debug tokens, 32 characters or more each. Unset, debug is off. See [Debug provider](#debug-provider). |
 | `APP_CHECK_RATE_LIMIT` | Both, optional | Requests per minute from one client address, both routes together. Default `60`. See [Rate limit](#rate-limit-and-the-play-integrity-quota). |
 
 A missing or malformed secret is a 503, and the function's log names the secret.
@@ -127,14 +128,15 @@ Both routes are `POST` to `https://<project-ref>.supabase.co/functions/v1/app-ch
 | Android | `{"platform": "android", "challenge": "...", "integrityToken": "..."}` | `requestHash` = lowercase hex SHA-256 of the challenge bytes. |
 | iOS, new key | `{"platform": "ios", "challenge": "...", "keyId": "...", "attestation": "..."}` | `attestKey` with `clientDataHash` = SHA-256 of the challenge bytes. |
 | iOS, attested key | `{"platform": "ios", "challenge": "...", "keyId": "...", "assertion": "..."}` | `generateAssertion` over the challenge bytes as `clientData`. |
+| [Debug](#debug-provider) | `{"platform": "debug", "debugToken": "..."}` | Nothing: no challenge, the token is one of `APP_CHECK_DEBUG_TOKENS`. |
 
 `keyId`, `attestation` and `assertion` are standard base64 (`+` and `/`, not base64url); `keyId` is the string `generateKey` returns. These are the `PlayIntegrityToken`, `AppAttestAttestation` and `AppAttestAssertion` of the [Flutter providers](#flutter-providers), with the bytes base64-encoded.
 
 | Status | Body | When |
 | --- | --- | --- |
 | 200 | `{"token": "...", "expiresAt": "2026-12-04T13:00:00.000Z"}` | Verified. Send `token` in the `x-app-check` header until `expiresAt`, an hour later. |
-| 400 | `{"error": "bad_request"}` | Not JSON, a missing or empty field, an unknown `platform`, invalid base64, or an iOS body without exactly one of `attestation` and `assertion`. The challenge is not used. |
-| 401 | `{"error": "<reason>"}` | Not trusted, and the challenge is used up. `bad_challenge`: unknown, expired or already used. `unknown_key`: an assertion with a key this backend never stored; attest a new key (`AppAttestProvider.deleteKey()`). `counter_replay`: an assertion counter that is not higher than the stored one. Otherwise the verifier's `reason`: Play Integrity (`bad_token`, `request_hash_mismatch`, `device_not_trusted`, ...) or App Attest (`nonce_mismatch`, `bad_signature`, ...). |
+| 400 | `{"error": "bad_request"}` | Not JSON, a missing or empty field, an unknown `platform`, invalid base64, an iOS body without exactly one of `attestation` and `assertion`, or a debug body without `debugToken`. The challenge is not used. |
+| 401 | `{"error": "<reason>"}` | Not trusted, and the challenge is used up. `bad_challenge`: unknown, expired or already used. `unknown_key`: an assertion with a key this backend never stored; attest a new key (`AppAttestProvider.deleteKey()`). `counter_replay`: an assertion counter that is not higher than the stored one. Otherwise the verifier's `reason`: Play Integrity (`bad_token`, `request_hash_mismatch`, `device_not_trusted`, ...) or App Attest (`nonce_mismatch`, `bad_signature`, ...). Debug: `debug_disabled` (`APP_CHECK_DEBUG_TOKENS` is not set) or `unknown_debug_token`. |
 | 404, 405 | `{"error": "not_found"}`, `{"error": "method_not_allowed"}` | Another path; a method other than `POST`. |
 | 413 | `{"error": "body_too_large"}` | A body over 32 KiB. The challenge is not used. |
 | 429 | `{"error": "rate_limited"}` | Both routes: too many requests from this address this minute. Retry after the `Retry-After` header's seconds (the rest of the minute); the challenge is not used. |
@@ -207,11 +209,45 @@ final attestation = await provider.attest(utf8.encode(challenge));
 | `PlayIntegrityProvider(cloudProjectNumber:)` | Android, Play Integrity Standard API. `prepare()` warms the token provider up; call it at app start. `attest()` prepares it if needed, and again when Google reports it expired. The `requestHash` is the lowercase hex SHA-256 of the challenge, the value to pass to `verifyVerdict`. | `PlayIntegrityToken(token)` |
 | `AppAttestProvider()` | iOS 15+, App Attest. The first call generates a key and attests it with `clientDataHash` = SHA-256(challenge), then keeps the key id in the keychain (this device only). Later calls sign the challenge with that key; the challenge is the assertion's `clientData`. If the device lost the key (reinstall, restore), it attests a new one. Call `deleteKey()` when the backend rejects an assertion. | `AppAttestAttestation(keyId, attestationObject)` the first time, `AppAttestAssertion(keyId, assertion)` after that. `keyId` is Apple's base64 string. |
 
-Failures are `PlatformException`s. Emulators and simulators cannot attest; the debug provider ([#7](../../issues/7)) covers them.
+Failures are `PlatformException`s. Emulators and simulators cannot attest; the [debug provider](#debug-provider) covers them.
 
 Setup: on Android, link the app to a Google Cloud project in Play Console (App integrity) and use that project's number. On iOS, add the App Attest capability to the app target: Xcode builds use Apple's development environment unless the entitlement says `production`; TestFlight and App Store builds always use production, which must match the `production` flag passed to `verifyAttestation`.
 
 Tests: `flutter test` runs the Dart side against a fake platform channel.
+
+## Debug provider
+
+Emulators, simulators and CI machines cannot pass Play Integrity or App Attest. For them, the exchange also accepts a **debug token**: a secret you generate, list in the `app-check` function's secrets and pass to the app when you build it.
+
+1. Generate one per developer or CI pipeline, 32 characters or more: `uuidgen`, or `openssl rand -base64 32`.
+2. List them, comma-separated: `supabase secrets set APP_CHECK_DEBUG_TOKENS=<token1>,<token2>`. Unset, debug is off and a debug exchange gets `401 debug_disabled`. An entry under 32 characters makes every debug exchange a 503; the log names its position, never its value.
+3. Use `DebugProvider` when the app is built with the token:
+
+```dart
+const debugToken = String.fromEnvironment('APP_CHECK_DEBUG_TOKEN');
+
+SupabaseAppCheck.initialize(
+  url: supabaseUrl,
+  publishableKey: supabaseKey,
+  cloudProjectNumber: 123456789012,
+  provider: debugToken.isEmpty ? null : DebugProvider(debugToken),
+);
+```
+
+- **Emulator or simulator:** `flutter run --dart-define=APP_CHECK_DEBUG_TOKEN=<token>`.
+- **CI:** keep the token in the CI's secrets, never in the repository, and pass it the same way. On GitHub Actions, through `env`, so the value is not pasted into the script:
+
+  ```yaml
+  - run: flutter test integration_test --dart-define=APP_CHECK_DEBUG_TOKEN="$APP_CHECK_DEBUG_TOKEN"
+    env:
+      APP_CHECK_DEBUG_TOKEN: ${{ secrets.APP_CHECK_DEBUG_TOKEN }}
+  ```
+
+- **Release builds:** `DebugProvider` throws `UnsupportedError`. Do not pass the define to a release build anyway: the value is compiled into the app, where anyone can read it.
+
+The exchange takes no challenge for a debug token: a challenge stops a captured attestation from being replayed, and the debug token is itself a secret its holder can send again and again. It is never compared as a string: WebCrypto `verify()` checks it against each entry's HMAC-SHA256 under a key made for the request, in constant time. Debug exchanges are rate-limited like the others. The App Check token it gets is an ordinary one with `platform` and `app_id` both `debug`: RLS policies and `requireAppCheck()` accept it.
+
+A debug token works from any machine, like a password. To revoke one, remove it from `APP_CHECK_DEBUG_TOKENS`, then delete the App Check tokens it already got: `delete from app_check.tokens where platform = 'debug';`. That deletes every debug token's; the devices still listed get new ones at their next refresh, within the hour. Leave `APP_CHECK_DEBUG_TOKENS` unset on projects that do not need it.
 
 ## License
 
