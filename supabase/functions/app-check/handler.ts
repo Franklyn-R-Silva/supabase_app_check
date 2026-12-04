@@ -31,8 +31,17 @@ const DEFAULT_RATE_LIMIT = 60;
  * rand -hex 16`). uuidgen gives 36 characters, `openssl rand -base64 32` 44;
  * anything shorter is likely typed by hand, and guessable. */
 const MIN_DEBUG_TOKEN_LENGTH = 32;
+/** An app version as the metrics store it; anything else is "unknown". It
+ * lands in a table, so it is short and has only the characters versions use
+ * (1.2.3+42). */
+const APP_VERSION = /^[0-9A-Za-z._+-]{1,32}$/;
 
 let warnedNoClientIp = false;
+
+// The Supabase Edge Runtime's global; plain Deno (the tests) has none.
+const edgeRuntime = (globalThis as {
+  EdgeRuntime?: { waitUntil(promise: Promise<unknown>): void };
+}).EdgeRuntime;
 
 export interface Deps {
   /** Reads a secret. Defaults to `Deno.env.get`. */
@@ -41,7 +50,19 @@ export interface Deps {
   fetch?: typeof globalThis.fetch;
   /** Defaults to the current time. */
   now?: Date;
+  /** Keeps the instance alive for the metrics write, which runs after the
+   * response. Defaults to `EdgeRuntime.waitUntil`. */
+  waitUntil?: (promise: Promise<unknown>) => void;
 }
+
+/** What an exchange is counted under, filled in as the exchange learns it. */
+interface Labels {
+  platform: string;
+  appVersion: string;
+}
+
+const appVersion = (value: unknown) =>
+  typeof value === "string" && APP_VERSION.test(value) ? value : "unknown";
 
 /** The client's fault: 400 for a malformed request, 401 for an untrusted
  * one, 413 for a body too large, 429 past the rate limit. */
@@ -79,6 +100,7 @@ export async function handle(
     env = (name) => Deno.env.get(name),
     fetch = globalThis.fetch,
     now = new Date(),
+    waitUntil = (promise) => edgeRuntime?.waitUntil(promise),
   }: Deps = {},
 ): Promise<Response> {
   const route = new URL(req.url).pathname.split("/").pop();
@@ -87,13 +109,17 @@ export async function handle(
   }
   if (req.method !== "POST") return json(405, { error: "method_not_allowed" });
 
+  const labels: Labels = { platform: "unknown", appVersion: "unknown" };
+  let response: Response;
+  let verdict: string;
   try {
     await rateLimit(req, env, fetch, now);
     if (route === "challenge") {
       const challenge = await rpc(env, fetch, "app_check_issue_challenge", {});
       return json(200, { challenge });
     }
-    return await exchange(req, env, fetch, now);
+    response = await exchange(req, env, fetch, now, labels);
+    verdict = labels.platform === "debug" ? "debug" : "verified";
   } catch (error) {
     const refusal =
       error instanceof PlayIntegrityError || error instanceof AppAttestError
@@ -101,17 +127,45 @@ export async function handle(
         : error;
     if (refusal instanceof Refusal) {
       console.warn(`app-check: ${refusal.status} ${refusal.reason}`);
-      return Response.json({ error: refusal.reason }, {
+      response = Response.json({ error: refusal.reason }, {
         status: refusal.status,
         headers: refusal.retryAfter
           ? { "retry-after": String(refusal.retryAfter) }
           : {},
       });
+      verdict = `rejected:${refusal.reason}`;
+    } else {
+      // Misconfiguration, Google or the database: never the device's fault.
+      // Same answer as requireAppCheck(): keep your state and retry later.
+      console.error("app-check:", error);
+      response = json(503, { error: "app_check_unavailable" });
+      verdict = "unavailable";
     }
-    // Misconfiguration, Google or the database: never the device's fault.
-    // Same answer as requireAppCheck(): keep your state and retry later.
-    console.error("app-check:", error);
-    return json(503, { error: "app_check_unavailable" });
+  }
+  // Not a 429: the rate limit keeps a flood away from the database, and
+  // counting what it refuses would bring the flood back.
+  if (route === "exchange" && verdict !== "rejected:rate_limited") {
+    waitUntil(countExchange(env, fetch, labels, verdict));
+  }
+  return response;
+}
+
+/** Counts the exchange in app_check.exchange_counts. Never throws: a failed
+ * write is logged, and the exchange's response is already decided. */
+async function countExchange(
+  env: (name: string) => string | undefined,
+  fetch: typeof globalThis.fetch,
+  labels: Labels,
+  verdict: string,
+): Promise<void> {
+  try {
+    await rpc(env, fetch, "app_check_count_exchange", {
+      p_platform: labels.platform,
+      p_app_version: labels.appVersion,
+      p_verdict: verdict,
+    });
+  } catch (error) {
+    console.error("app-check: metrics:", error);
   }
 }
 
@@ -120,6 +174,7 @@ async function exchange(
   env: (name: string) => string | undefined,
   fetch: typeof globalThis.fetch,
   now: Date,
+  labels: Labels,
 ): Promise<Response> {
   const body = await readJson(req);
   const field = (name: string): string | undefined => {
@@ -136,10 +191,21 @@ async function exchange(
       throw new Refusal(400, "bad_request");
     }
   };
+  const platform = field("platform") ?? "";
+  if (["android", "ios", "debug"].includes(platform)) {
+    labels.platform = platform;
+  }
+
   const issue = async (
     appId: string,
     platform: "android" | "ios" | "debug",
   ) => {
+    // The app's own word, so counted only once it is verified: a rejected
+    // client cannot fill the table with versions of its choosing. Android's
+    // comes from Google's verdict instead.
+    if (platform !== "android") {
+      labels.appVersion = appVersion(body?.appVersion);
+    }
     const token = await rpc(env, fetch, "app_check_issue_token", {
       p_app_id: appId,
       p_platform: platform,
@@ -152,7 +218,7 @@ async function exchange(
 
   // No challenge: it stops a captured attestation from being replayed, and a
   // debug token is a secret its holder can send any number of times anyway.
-  if (field("platform") === "debug") {
+  if (platform === "debug") {
     const debugToken = field("debugToken");
     if (!debugToken) throw new Refusal(400, "bad_request");
     await checkDebugToken(env, debugToken);
@@ -170,7 +236,7 @@ async function exchange(
     if (ok !== true) throw new Refusal(401, "bad_challenge");
   };
 
-  switch (field("platform")) {
+  switch (platform) {
     case "android": {
       const integrityToken = field("integrityToken");
       if (!integrityToken) throw new Refusal(400, "bad_request");
@@ -187,6 +253,12 @@ async function exchange(
         serviceAccount: config.serviceAccount,
         fetch,
       });
+      // Signed by Google, so counted for rejected verdicts too. A string, and
+      // only when appRecognitionVerdict is not UNEVALUATED.
+      labels.appVersion = appVersion(
+        (payload as { appIntegrity?: { versionCode?: unknown } } | undefined)
+          ?.appIntegrity?.versionCode,
+      );
       verifyVerdict({ ...config, payload, requestHash, now });
       return await issue(config.packageName, "android");
     }

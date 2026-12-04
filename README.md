@@ -23,9 +23,12 @@ Run [`supabase/app_check.sql`](supabase/app_check.sql) in the SQL editor or as a
 | `app_check.update_app_attest_counter(key_id, counter)` | Sets the counter only if it is higher than the stored one, in one statement: of two concurrent assertions with the same counter, one gets true. `service_role` only. |
 | `app_check.request_counts` | Requests per client address and minute, for the exchange's [rate limit](#rate-limit-and-the-play-integrity-quota): a keyed hash of the address (never the address itself), the `minute` and its number of `requests`. No access for `anon`, `authenticated` or `service_role`. |
 | `app_check.count_request(ip_hash)` | Counts one request in the current minute and returns that minute's count, this one included. Insert or increment in one statement, so concurrent requests each get their own number. `service_role` only. |
-| `public.app_check_issue_token(p_app_id, p_platform, p_ttl)`, `public.app_check_issue_challenge()`, `public.app_check_consume_challenge(p_challenge)`, `public.app_check_store_app_attest_key(p_key_id, p_app_id, p_public_key)`, `public.app_check_app_attest_key(p_key_id)`, `public.app_check_update_app_attest_counter(p_key_id, p_counter)`, `public.app_check_count_request(p_ip_hash)` | Thin wrappers over the functions above, for the Edge Function. `service_role` only. |
+| `app_check.exchange_counts` | Exchanges per `hour`, `platform`, `app_version` and `verdict`, for [Before enforcing](#before-enforcing). No access for `anon`, `authenticated` or `service_role`. |
+| `app_check.count_exchange(platform, app_version, verdict)` | Counts one exchange in the current hour and returns that hour's count for its labels, in one statement. `service_role` only. |
+| `app_check.exchange_metrics` | A view of `exchange_counts` with each count's `percent` of its hour and platform, to read in Studio. `security_invoker`, and no access for `anon`, `authenticated` or `service_role`. |
+| `public.app_check_issue_token(p_app_id, p_platform, p_ttl)`, `public.app_check_issue_challenge()`, `public.app_check_consume_challenge(p_challenge)`, `public.app_check_store_app_attest_key(p_key_id, p_app_id, p_public_key)`, `public.app_check_app_attest_key(p_key_id)`, `public.app_check_update_app_attest_counter(p_key_id, p_counter)`, `public.app_check_count_request(p_ip_hash)`, `public.app_check_count_exchange(p_platform, p_app_version, p_verdict)` | Thin wrappers over the functions above, for the Edge Function. `service_role` only. |
 | `public.app_check_verified()` | `verified()` over the Data API, for [`requireAppCheck()`](#require-app-check-in-your-edge-functions). Same grants as `verified()`: it only says whether the token the caller sent is valid. |
-| `app-check-delete-expired` | An hourly pg_cron job that deletes expired tokens and challenges and the request counts of past minutes, scheduled only where pg_cron is enabled. |
+| `app-check-delete-expired` | An hourly pg_cron job that deletes expired tokens and challenges, the request counts of past minutes and exchange counts over 90 days old, scheduled only where pg_cron is enabled. |
 
 The [exchange Edge Function](#exchange-edge-function) calls the `public` wrappers with the service role key over PostgREST rpc (`POST /rest/v1/rpc/<name>`, which is also what supabase-js `rpc()` sends), so the `app_check` schema stays out of the Data API and there is no extra setup step:
 
@@ -130,6 +133,8 @@ Both routes are `POST` to `https://<project-ref>.supabase.co/functions/v1/app-ch
 | iOS, attested key | `{"platform": "ios", "challenge": "...", "keyId": "...", "assertion": "..."}` | `generateAssertion` over the challenge bytes as `clientData`. |
 | [Debug](#debug-provider) | `{"platform": "debug", "debugToken": "..."}` | Nothing: no challenge, the token is one of `APP_CHECK_DEBUG_TOKENS`. |
 
+Any of them can add `"appVersion": "42"`, the app's build number, for the [metrics](#before-enforcing). It is optional and never refused: anything but 1 to 32 of `0-9A-Za-z._+-` is counted as `unknown`. Android ignores it and counts the `versionCode` from Google's verdict.
+
 `keyId`, `attestation` and `assertion` are standard base64 (`+` and `/`, not base64url); `keyId` is the string `generateKey` returns. These are the `PlayIntegrityToken`, `AppAttestAttestation` and `AppAttestAssertion` of the [Flutter providers](#flutter-providers), with the bytes base64-encoded.
 
 | Status | Body | When |
@@ -189,6 +194,7 @@ PostgREST, Storage, Functions and Auth requests then carry the `x-app-check` hea
 - **Failures never block the app:** if attestation or the exchange fails, or takes longer than 15 seconds, the request goes out without the header and the backend decides. Refreshes then back off (30 seconds, doubling up to 32 minutes), so a device that cannot attest does not spend the Play Integrity quota. `401 unknown_key` deletes the App Attest key and attests a new one, once; every other failure, including `503 app_check_unavailable`, keeps the key.
 - **Rejected token:** a `401 {"error":"app_check_required"}` (what `requireAppCheck` answers) drops the token, gets a new one and sends the request again, once. If the new token is rejected too, refreshes back off as after a failure, so each request does not cost an exchange. Only requests with a buffered body are sent again; a multipart or streamed upload gets the 401. A `503 app_check_unavailable` keeps the token and is not sent again.
 - `getToken()` returns the current token, or `null`, for your own calls to the same project.
+- **App version:** pass `appVersion:` your build number (`PackageInfo.buildNumber` if the app already uses package_info_plus) to label the [exchange metrics](#before-enforcing) on iOS and debug; without it they count as `unknown`. The package does not read it itself, which would take package_info_plus or more platform code. Android's comes from Google's verdict.
 
 The package depends on `http`, not on `supabase_flutter`, so it does not pin your `supabase_flutter` version (older versions name the key `anonKey`).
 
@@ -248,6 +254,47 @@ SupabaseAppCheck.initialize(
 The exchange takes no challenge for a debug token: a challenge stops a captured attestation from being replayed, and the debug token is itself a secret its holder can send again and again. It is never compared as a string: WebCrypto `verify()` checks it against each entry's HMAC-SHA256 under a key made for the request, in constant time. Debug exchanges are rate-limited like the others. The App Check token it gets is an ordinary one with `platform` and `app_id` both `debug`: RLS policies and `requireAppCheck()` accept it.
 
 A debug token works from any machine, like a password. To revoke one, remove it from `APP_CHECK_DEBUG_TOKENS`, then delete the App Check tokens it already got: `delete from app_check.tokens where platform = 'debug';`. That deletes every debug token's; the devices still listed get new ones at their next refresh, within the hour. Leave `APP_CHECK_DEBUG_TOKENS` unset on projects that do not need it.
+
+## Before enforcing
+
+A policy with `(select app_check.verified())` refuses every request without a token, including every install of a version from before you added `SupabaseAppCheck`. Look at the numbers first.
+
+**What is counted.** The `app-check` function counts every `exchange` it answers, once, in `app_check.exchange_counts`, per hour and:
+
+| Column | Values |
+| --- | --- |
+| `platform` | `android`, `ios`, `debug`, or `unknown` for a body without one of them (a 400 or a 413). |
+| `app_version` | Android: the `versionCode` from Google's verdict, also when the verdict is rejected; `unknown` when Google was not asked or the verdict is `UNEVALUATED`. iOS and debug: the `appVersion` the app sent (see [Flutter](#flutter-the-token-on-every-supabase-request)), only once verified, so a rejected client cannot fill the table with values of its choosing; `unknown` otherwise. |
+| `verdict` | `verified` (Android, iOS), `debug`, `rejected:<reason>` with the 400, 401 or 413 `error` of the [HTTP contract](#http-contract), or `unavailable` for a 503 (Google, the database or a secret), so outages show up. |
+
+429s are not counted: the rate limit keeps a flood away from the database, and a write per refusal would bring it back. The log still has `app-check: 429 rate_limited`. Challenges are not counted either.
+
+The write goes to `EdgeRuntime.waitUntil` after the response is decided, so it adds no latency, and a failed write is logged as `app-check: metrics:` and changes no response. The cleanup job deletes counts over 90 days old: enough to compare a few releases before and after, at one small row per hour, platform, version and verdict.
+
+**Read it** in Studio's SQL editor. No API role can read the table or the `app_check.exchange_metrics` view, which adds each count's `percent` of its hour and platform:
+
+```sql
+select * from app_check.exchange_metrics order by hour desc, platform, exchanges desc;
+
+-- The last 7 days, per platform, version and verdict.
+select platform, app_version, verdict, sum(exchanges) as exchanges
+  from app_check.exchange_counts
+ where hour > now() - interval '7 days'
+ group by 1, 2, 3
+ order by 1, 2, 4 desc;
+```
+
+These are exchanges, not devices: a verified device exchanges about once an hour, and one that keeps failing retries with back-off (30 seconds, doubling up to 32 minutes), so a failing device weighs more than a verified one.
+
+**Requests without a token.** The counts only show apps that call the exchange. Older versions never do, and nothing on the Supabase side counts their requests: RLS cannot log them (GET requests run in read-only transactions), and the API logs cannot either. The API gateway logs (`edge_logs` in the Logs Explorer) keep only a fixed list of request headers, such as `user-agent` and `x-client-info`, and `x-app-check` is not on it ([Log field reference](https://supabase.com/docs/guides/observability/log-field-reference#captured-http-headers)); Edge Function invocation logs keep fewer. So measure old versions where the stores already do: Play Console's statistics and App Store Connect's App Analytics both break active devices down by app version.
+
+**It is safe to enforce when**, over at least a week:
+
+1. The versions without `SupabaseAppCheck` are a share of active devices, in the stores' numbers, that you accept to lock out (or have force-updated).
+2. On each platform you ship, `verified` is nearly all exchanges. The rejections left are the ones App Check is for (`device_not_trusted`, `app_not_recognized`), not ones that point at your setup: many `certificate_mismatch`, `package_mismatch` or `app_id_mismatch` usually mean a wrong secret, and `aaguid_mismatch` a wrong `APP_ATTEST_ENVIRONMENT`.
+3. `unavailable` is close to zero. A steady share means a secret, the Play Integrity quota or the database, and enforcing then locks out users who did nothing wrong.
+
+Then enforce one table or function at a time, starting with what abuse costs you most, and keep the query above open for the first days.
 
 ## License
 
