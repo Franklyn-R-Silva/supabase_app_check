@@ -1,0 +1,111 @@
+// Requires a valid App Check token in your own Edge Functions, for the ones
+// that never reach Postgres through RLS (sending email, calling a paid API).
+// The token is checked by app_check.verified() itself, through the
+// public.app_check_verified() wrapper over the Data API: no second copy of the
+// check, and no database driver.
+
+/**
+ * How long a valid token is trusted without asking Postgres again. A token
+ * revoked, or expired, while an instance has it cached still passes there for
+ * up to this long.
+ */
+const CACHE_TTL_MS = 60_000;
+/** Most tokens cached per instance. When full, the oldest entry goes. */
+const CACHE_MAX = 1000;
+/** How long to wait for Postgres before answering 503. */
+const CHECK_TIMEOUT_MS = 5_000;
+
+// SHA-256 of the token (base64) -> when to ask Postgres again. Only valid
+// tokens are cached, so random tokens from an attacker cannot push them out.
+// shortcut: requests that arrive together before the first answer each ask
+// Postgres; share the pending check if bursts of new tokens show up in load.
+const cache = new Map<string, number>();
+
+export interface RequireAppCheckOptions {
+  /** Defaults to `SUPABASE_URL`, which every Edge Function has. */
+  supabaseUrl?: string;
+  /**
+   * A key with the `anon` role: defaults to the `default` key of
+   * `SUPABASE_PUBLISHABLE_KEYS`, or else `SUPABASE_ANON_KEY`.
+   */
+  apiKey?: string;
+  /** For tests. */
+  fetch?: typeof globalThis.fetch;
+  /** For tests: the current time in milliseconds. */
+  now?: number;
+}
+
+const deny = (status: 401 | 503, error: string) =>
+  Response.json({ error }, { status });
+
+/**
+ * Returns `null` when the request's `x-app-check` header holds a valid token.
+ * Otherwise returns the response to send: 401 when the token is missing or
+ * invalid, 503 when it cannot be checked (the client should keep its token
+ * and retry).
+ */
+export async function requireAppCheck(
+  req: Request,
+  {
+    supabaseUrl,
+    apiKey,
+    fetch = globalThis.fetch,
+    now = Date.now(),
+  }: RequireAppCheckOptions = {},
+): Promise<Response | null> {
+  const token = req.headers.get("x-app-check");
+  if (!token) return deny(401, "app_check_required");
+
+  const key = btoa(String.fromCharCode(
+    ...new Uint8Array(
+      await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token)),
+    ),
+  ));
+  if ((cache.get(key) ?? 0) > now) return null;
+  cache.delete(key);
+
+  let valid: unknown;
+  try {
+    supabaseUrl ??= Deno.env.get("SUPABASE_URL");
+    apiKey ??= Deno.env.has("SUPABASE_PUBLISHABLE_KEYS")
+      ? JSON.parse(Deno.env.get("SUPABASE_PUBLISHABLE_KEYS")!).default
+      : Deno.env.get("SUPABASE_ANON_KEY");
+    if (!supabaseUrl || !apiKey) {
+      throw new Error("SUPABASE_URL or the publishable key is not set");
+    }
+    // PostgREST puts the forwarded x-app-check in request.headers, where
+    // verified() reads it. POST, not GET: a read replica load balancer sends
+    // it to the primary, which has a token the moment it is issued.
+    const response = await fetch(
+      `${supabaseUrl}/rest/v1/rpc/app_check_verified`,
+      {
+        method: "POST",
+        headers: {
+          apikey: apiKey,
+          authorization: `Bearer ${apiKey}`,
+          "content-type": "application/json",
+          "x-app-check": token,
+        },
+        body: "{}",
+        // A hung database is a 503 too, not a request held until the limit.
+        signal: AbortSignal.timeout(CHECK_TIMEOUT_MS),
+      },
+    );
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}: ${await response.text()}`);
+    }
+    valid = await response.json();
+  } catch (error) {
+    console.error("requireAppCheck: cannot check the token:", error);
+    return deny(503, "app_check_unavailable");
+  }
+  if (valid === false) return deny(401, "app_check_required");
+  if (valid !== true) {
+    console.error("requireAppCheck: unexpected answer:", valid);
+    return deny(503, "app_check_unavailable");
+  }
+
+  if (cache.size >= CACHE_MAX) cache.delete(cache.keys().next().value!);
+  cache.set(key, now + CACHE_TTL_MS);
+  return null;
+}

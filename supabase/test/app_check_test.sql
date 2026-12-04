@@ -366,4 +366,37 @@ begin
 end
 $$;
 
+\echo '== app_check_verified(): verified() over the Data API, for requireAppCheck()'
+do $$
+declare
+  v_token text := app_check.issue_token('com.example.app', 'android');
+  who     text;
+begin
+  assert (select provolatile from pg_proc where oid = 'public.app_check_verified()'::regprocedure) = 's',
+         'app_check_verified() is stable';
+  assert not (select prosecdef from pg_proc where oid = 'public.app_check_verified()'::regprocedure),
+         'app_check_verified() runs as the caller';
+  assert not has_function_privilege('public', 'public.app_check_verified()', 'execute'),
+         'public cannot run app_check_verified()';
+  foreach who in array array['anon', 'authenticated', 'service_role'] loop
+    assert has_function_privilege(who, 'public.app_check_verified()', 'execute'),
+           who || ' runs app_check_verified()';
+    perform test.act_as(who, test.headers(v_token));
+    assert public.app_check_verified(), who || ': valid token';
+    perform test.act_as(who, test.headers(rpad('forged', 43, '_')));
+    assert not public.app_check_verified(), who || ': forged token';
+    perform test.act_as(who, '{"accept": "*/*"}');
+    assert not public.app_check_verified(), who || ': no x-app-check header';
+    perform test.act_as(who, '{"x-app-check": ');
+    assert not public.app_check_verified(), who || ': request.headers not JSON';
+  end loop;
+  perform test.act_as('postgres');
+  update app_check.tokens set expires_at = now() - interval '1 second'
+   where token_hash = sha256(convert_to(v_token, 'UTF8'));
+  perform test.act_as('anon', test.headers(v_token));
+  assert not public.app_check_verified(), 'expired token';
+  perform test.act_as('postgres');
+end
+$$;
+
 \echo 'All SQL tests passed.'

@@ -18,6 +18,7 @@ Run [`supabase/app_check.sql`](supabase/app_check.sql) in the SQL editor or as a
 | `app_check.issue_challenge()` | Stores a new challenge, valid for 5 minutes, and returns it. `service_role` only. |
 | `app_check.consume_challenge(challenge)` | True the first time for an issued, unexpired challenge, false otherwise; checking and deleting is one statement, so it works once even under concurrent calls. `service_role` only. |
 | `public.app_check_issue_token(p_app_id, p_platform, p_ttl)`, `public.app_check_issue_challenge()`, `public.app_check_consume_challenge(p_challenge)` | Thin wrappers over `issue_token`, `issue_challenge` and `consume_challenge`, for the Edge Function. `service_role` only. |
+| `public.app_check_verified()` | `verified()` over the Data API, for [`requireAppCheck()`](#require-app-check-in-your-edge-functions). Same grants as `verified()`: it only says whether the token the caller sent is valid. |
 | `app-check-delete-expired` | An hourly pg_cron job that deletes expired tokens and challenges, scheduled only where pg_cron is enabled. |
 
 The Edge Function calls the `public` wrappers with the service role key through supabase-js, so the `app_check` schema stays out of the Data API and there is no extra setup step:
@@ -47,6 +48,32 @@ create policy "orders need app check" on public.orders
 Revoke tokens with a delete, for example `delete from app_check.tokens where app_id = 'com.example.app';`.
 
 Tests: `tool/test_sql.sh` runs [`supabase/test/app_check_test.sql`](supabase/test/app_check_test.sql) on a throwaway `postgres:17-alpine` container (needs Docker).
+
+## Require App Check in your Edge Functions
+
+RLS policies only protect requests that reach Postgres. For an Edge Function that never does (sending email, calling a paid API), put [`require_app_check.ts`](supabase/functions/_shared/require_app_check.ts) in your `supabase/functions/_shared/` folder and call it first:
+
+```ts
+import { requireAppCheck } from "../_shared/require_app_check.ts";
+
+Deno.serve(async (req) => {
+  const denied = await requireAppCheck(req);
+  if (denied) return denied;
+  // The request carries a valid App Check token.
+  return new Response("sent");
+});
+```
+
+`requireAppCheck(req)` returns `null` when the `x-app-check` header holds a valid token, and otherwise the response to send:
+
+| Status | Body | When | What the client should do |
+| --- | --- | --- | --- |
+| 401 | `{"error":"app_check_required"}` | No token, or one that was never issued, has expired or was revoked. | Get a new token. |
+| 503 | `{"error":"app_check_unavailable"}` | The token could not be checked: database or network down, `app_check.sql` not installed. | Keep the token and retry later. |
+
+The token is checked by `app_check.verified()` itself, through `public.app_check_verified()` over the Data API, with `SUPABASE_URL` and the project's publishable key (`SUPABASE_PUBLISHABLE_KEYS`, or the legacy `SUPABASE_ANON_KEY`), which every Edge Function already has: no database driver and no extra secret.
+
+Valid tokens are cached in each function instance for 60 seconds (by the token's SHA-256, at most 1000 of them), so an instance checks each token in Postgres once a minute instead of on every request. The cost: **a token you revoke, or one that expires, can still pass for up to 60 seconds** in an instance that checked it just before. Invalid tokens are never cached.
 
 ## App Attest verification
 

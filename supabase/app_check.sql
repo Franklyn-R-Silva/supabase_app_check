@@ -217,3 +217,21 @@ begin
   end if;
 end
 $$;
+
+-- What requireAppCheck() calls from your own Edge Functions
+-- (supabase/functions/_shared/require_app_check.ts): verified() itself, over
+-- the Data API, with the x-app-check header the function forwards. Same grants
+-- as verified(): it only says whether the token the caller sent is valid,
+-- which tells nothing to a caller without one. Runs as the caller, like the
+-- wrappers above.
+create or replace function public.app_check_verified()
+returns boolean
+language sql
+stable
+set search_path = ''
+as $$
+  select app_check.verified()
+$$;
+
+revoke all on function public.app_check_verified() from public;
+grant execute on function public.app_check_verified() to anon, authenticated, service_role;
