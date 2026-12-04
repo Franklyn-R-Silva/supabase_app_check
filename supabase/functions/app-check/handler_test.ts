@@ -1,7 +1,7 @@
 // Run with tool/test_deno.sh.
 //
-// The handler runs for real, with the real verifiers; PostgREST and Google
-// are a fake fetch. The fake database behaves like supabase/app_check.sql
+// The handler runs for real, with the real verifiers; PostgREST, Google and
+// Cloudflare are a fake fetch. The fake database behaves like supabase/app_check.sql
 // (single-use challenges, a counter that only moves forward, requests counted
 // per address, all in one minute, exchanges counted), whose own tests
 // are in supabase/test/app_check_test.sql. iOS attestations are Apple's real
@@ -56,6 +56,7 @@ const ENV: Record<string, string | undefined> = {
   PLAY_INTEGRITY_SERVICE_ACCOUNT: SERVICE_ACCOUNT,
   APP_ATTEST_APP_ID: APP_ID,
   APP_ATTEST_ENVIRONMENT: "development",
+  TURNSTILE_SECRET_KEY: "turnstile-secret",
 };
 
 /** A verdict for `challenge`, as Google decodes it. */
@@ -76,7 +77,8 @@ const verdict = (challenge: string) => ({
 
 type Key = { app_id: string; public_key: string; counter: number };
 
-/** A fake PostgREST and Google behind one fetch, and the handler on top. */
+/** A fake PostgREST, Google and Cloudflare behind one fetch, and the handler
+ * on top. */
 function backend(env = ENV, now = NOW) {
   const db = {
     challenges: new Set<string>(),
@@ -96,6 +98,8 @@ function backend(env = ENV, now = NOW) {
     hung: new Set<string>(),
   };
   const google = { calls: 0, status: 200, payload: undefined as unknown };
+  /** siteverify: `answer` for every token, and the tokens it was asked about. */
+  const cloudflare = { tokens: [] as string[], answer: {} as unknown };
 
   const respond = (
     url: string,
@@ -109,6 +113,12 @@ function backend(env = ENV, now = NOW) {
       return google.status === 200
         ? Response.json({ tokenPayloadExternal: google.payload })
         : Response.json({ error: {} }, { status: google.status });
+    }
+    if (url === "https://challenges.cloudflare.com/turnstile/v0/siteverify") {
+      const form = new URLSearchParams(init?.body as URLSearchParams);
+      assertEquals(form.get("secret"), env.TURNSTILE_SECRET_KEY);
+      cloudflare.tokens.push(form.get("response")!);
+      return Response.json(cloudflare.answer);
     }
     const prefix = `${SUPABASE_URL}/rest/v1/rpc/`;
     assert(url.startsWith(prefix), url);
@@ -206,7 +216,7 @@ function backend(env = ENV, now = NOW) {
     db.challenges.add(value);
     return value;
   };
-  return { db, google, pending, send, call, challenge };
+  return { db, google, cloudflare, pending, send, call, challenge };
 }
 
 const TOKEN = (n: number) => ({
@@ -231,6 +241,33 @@ Deno.test("unknown routes are 404, other methods 405", async () => {
   assertEquals((await call("challenge", undefined, "GET")).status, 405);
   assertEquals((await call("exchange", undefined, "GET")).status, 405);
   assertEquals(db.calls, []);
+});
+
+Deno.test("CORS: a browser gets the preflight, and every answer with Date exposed", async () => {
+  const { db, pending, send } = backend();
+  const preflight = await send("exchange", undefined, "OPTIONS");
+  assertEquals(preflight.status, 204);
+  assertEquals(Object.fromEntries(preflight.headers), {
+    "access-control-allow-origin": "*",
+    "access-control-allow-headers":
+      "authorization, x-client-info, apikey, content-type",
+    "access-control-allow-methods": "POST",
+    "access-control-expose-headers": "date",
+  });
+  assertEquals(db.calls, []);
+
+  for (
+    const response of [
+      await send("challenge"),
+      await send("exchange", {}), // 400
+      await send("tokens", {}), // 404
+    ]
+  ) {
+    assertEquals(response.headers.get("access-control-allow-origin"), "*");
+    assertEquals(response.headers.get("access-control-expose-headers"), "date");
+    await response.body?.cancel();
+  }
+  await Promise.all(pending);
 });
 
 // --- Android ----------------------------------------------------------------
@@ -497,6 +534,119 @@ Deno.test("ios: an assertion for another challenge or an unknown key is 401", as
   assertEquals([db.keys.get(bytea(keyId))!.counter, db.tokens.length], [0, 0]);
 });
 
+// --- web ----------------------------------------------------------------------
+
+/** What siteverify answers for a token the widget made with `challenge` as
+ * cData (none with Cloudflare's test keys). */
+const passed = (challenge?: string) => ({
+  success: true,
+  hostname: "app.example.com",
+  "error-codes": [],
+  cdata: challenge,
+});
+const web = (challenge: string) => ({
+  platform: "web",
+  challenge,
+  turnstileToken: "t",
+});
+
+Deno.test("web: a Turnstile token for the challenge gets a token, once per challenge", async () => {
+  const { db, cloudflare, call } = backend();
+  const { body: { challenge } } = await call("challenge");
+  cloudflare.answer = passed(challenge);
+
+  assertEquals(await call("exchange", web(challenge)), {
+    status: 200,
+    body: TOKEN(1),
+  });
+  assertEquals(db.tokens, [
+    { p_app_id: "app.example.com", p_platform: "web", p_ttl: "3600 seconds" },
+  ]);
+  assertEquals(db.calls, [
+    "app_check_issue_challenge",
+    "app_check_consume_challenge",
+    "app_check_issue_token",
+  ]);
+
+  // The same challenge again: refused before Cloudflare is asked.
+  assertEquals(await call("exchange", web(challenge)), {
+    status: 401,
+    body: { error: "bad_challenge" },
+  });
+  assertEquals(cloudflare.tokens, ["t"]);
+});
+
+Deno.test("web: app_id is the hostname siteverify reports, never one the client sends", async () => {
+  const { db, cloudflare, challenge, call } = backend();
+  const c = challenge();
+  cloudflare.answer = passed(c);
+  const forged = {
+    ...web(c),
+    hostname: "attacker.example",
+    appId: "attacker.example",
+    app_id: "attacker.example",
+    p_app_id: "attacker.example",
+  };
+  assertEquals((await call("exchange", forged)).status, 200);
+  assertEquals(db.tokens.map((t) => t.p_app_id), ["app.example.com"]);
+});
+
+Deno.test("web: limitedUse: true gets a 5-minute limited-use token, as on mobile", async () => {
+  const { db, cloudflare, challenge, call } = backend();
+  const c = challenge();
+  cloudflare.answer = passed(c);
+  assertEquals(await call("exchange", { ...web(c), limitedUse: true }), {
+    status: 200,
+    body: {
+      token: "token-1",
+      expiresAt: new Date(NOW.getTime() + 300_000).toISOString(),
+    },
+  });
+  assertEquals(db.tokens, [{
+    p_app_id: "app.example.com",
+    p_platform: "web",
+    p_ttl: "300 seconds",
+    p_limited_use: true,
+  }]);
+});
+
+Deno.test("web: a token Cloudflare rejects, or made for another challenge, is 401", async () => {
+  const { db, cloudflare, challenge, call } = backend();
+  const exchange = async (answer: unknown) => {
+    cloudflare.answer = answer;
+    return (await call("exchange", web(challenge()))).body.error;
+  };
+  assertEquals(
+    await exchange({
+      success: false,
+      "error-codes": ["invalid-input-response"],
+    }),
+    "bad_token",
+  );
+  assertEquals(
+    await exchange({ success: false, "error-codes": ["timeout-or-duplicate"] }),
+    "token_expired",
+  );
+  assertEquals(await exchange(passed(challenge())), "challenge_mismatch");
+  assertEquals(await exchange(passed()), "challenge_mismatch"); // test keys
+  assertEquals(db.tokens, []);
+  assert(logs.includes("app-check: 401 challenge_mismatch"));
+});
+
+Deno.test("web: a wrong secret or Cloudflare failing is a 503, not the browser's fault", async () => {
+  const { db, cloudflare, challenge, call } = backend();
+  for (
+    const answer of [
+      { success: false, "error-codes": ["invalid-input-secret"] },
+      { success: false, "error-codes": ["internal-error"] },
+    ]
+  ) {
+    cloudflare.answer = answer;
+    assertEquals(await call("exchange", web(challenge())), unavailable);
+  }
+  assertEquals(db.tokens, []);
+});
+
 // --- debug --------------------------------------------------------------------
 
 const DEBUG_TOKEN = "0f6a3c2e-6b1d-4c8e-9a57-3e2d1f0b9c84"; // uuidgen
@@ -659,6 +809,8 @@ Deno.test("a malformed request is 400 and leaves the challenge unused", async ()
       { ...ios, attestation: "AAAA", assertion: "AAAA" },
       { ...ios, assertion: "not base64!" },
       { ...ios, keyId: "s_134MbeEEZDZKCvOTf-jZgNhpoDwdXZ8cKfTym8FUg" }, // base64url
+      { platform: "web", turnstileToken: "t" },
+      { platform: "web", challenge: c, turnstileToken: 42 },
       { platform: "debug", challenge: c },
       { platform: "debug", debugToken: 42 },
       { platform: "debug", debugToken: "" },
@@ -696,12 +848,18 @@ Deno.test("missing or invalid secrets are a 503 that names them", async () => {
     ],
     [{ APP_ATTEST_APP_ID: undefined }, "APP_ATTEST_APP_ID"],
     [{ APP_ATTEST_ENVIRONMENT: "staging" }, "APP_ATTEST_ENVIRONMENT"],
+    [{ TURNSTILE_SECRET_KEY: undefined }, "TURNSTILE_SECRET_KEY"],
   ];
   for (const [change, name] of cases) {
-    const { db, google, challenge, call } = backend({ ...ENV, ...change });
+    const { db, google, cloudflare, challenge, call } = backend({
+      ...ENV,
+      ...change,
+    });
     const c = challenge(DEV_CHALLENGE);
     const request = name.startsWith("PLAY_INTEGRITY")
       ? { platform: "android", challenge: c, integrityToken: "t" }
+      : name.startsWith("TURNSTILE")
+      ? web(c)
       : attestation(c);
     logs.length = 0;
     assertEquals(await call("exchange", request), {
@@ -712,7 +870,11 @@ Deno.test("missing or invalid secrets are a 503 that names them", async () => {
     assert(!logs.some((line) => line.includes("s3cr3t")), "secret logged");
     // Nothing was used up or asked for.
     assert(db.challenges.has(c), name);
-    assertEquals([db.calls, google.calls], [[], 0], name);
+    assertEquals(
+      [db.calls, google.calls, cloudflare.tokens],
+      [[], 0, []],
+      name,
+    );
   }
   const { call } = backend({ ...ENV, SUPABASE_URL: undefined });
   assertEquals((await call("challenge")).status, 503);
@@ -968,7 +1130,9 @@ Deno.test("a body over 32 KiB is 413, read no further, and leaves the challenge 
 // --- metrics --------------------------------------------------------------------
 
 Deno.test("metrics: each exchange is counted once, with platform, app version and verdict", async () => {
-  const { db, google, challenge, call } = backend(debugEnv(DEBUG_TOKEN));
+  const { db, google, cloudflare, challenge, call } = backend(
+    debugEnv(DEBUG_TOKEN),
+  );
   // An appVersion the app sends is ignored on Android: Google signs its own.
   const android = (c: string) =>
     call("exchange", {
@@ -998,7 +1162,7 @@ Deno.test("metrics: each exchange is counted once, with platform, app version an
   google.status = 503;
   assertEquals((await android(challenge())).status, 503);
 
-  // iOS and debug: the app's appVersion, once the request is verified.
+  // iOS, web and debug: the app's appVersion, once the request is verified.
   const v = { appVersion: "1.2.3+42" };
   assertEquals(
     (await call("exchange", { ...attestation(challenge(DEV_CHALLENGE)), ...v }))
@@ -1017,9 +1181,19 @@ Deno.test("metrics: each exchange is counted once, with platform, app version an
     (await call("exchange", { ...debug(OTHER_DEBUG_TOKEN), ...v })).status,
     401,
   );
+  c = challenge();
+  cloudflare.answer = passed(c);
+  assertEquals((await call("exchange", { ...web(c), ...v })).status, 200);
+  assertEquals(
+    (await call("exchange", { ...web(challenge()), ...v })).status,
+    401,
+  );
 
   // No platform to count it under.
-  assertEquals((await call("exchange", { platform: "web", ...v })).status, 400);
+  assertEquals(
+    (await call("exchange", { platform: "macos", ...v })).status,
+    400,
+  );
   assertEquals((await call("exchange", "x".repeat(32 * 1024 + 1))).status, 413);
 
   assertEquals(db.metrics, [
@@ -1032,6 +1206,8 @@ Deno.test("metrics: each exchange is counted once, with platform, app version an
     "ios unknown rejected:nonce_mismatch",
     "debug 1.2.3+42 debug",
     "debug unknown rejected:unknown_debug_token",
+    "web 1.2.3+42 verified",
+    "web unknown rejected:challenge_mismatch",
     "unknown unknown rejected:bad_request",
     "unknown unknown rejected:body_too_large",
   ]);

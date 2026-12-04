@@ -6,8 +6,9 @@
 /// An [AppCheckProvider] turns a server challenge into a platform
 /// attestation: [PlayIntegrityProvider] on Android, [AppAttestProvider] on
 /// iOS. Both bind the attestation to SHA-256(challenge), which is what the
-/// exchange Edge Function checks. [DebugProvider] stands in for them on
-/// emulators, simulators and CI.
+/// exchange Edge Function checks. [TurnstileProvider] binds a Cloudflare
+/// Turnstile token to the challenge on the web. [DebugProvider] stands in for
+/// them on emulators, simulators and CI.
 library;
 
 import 'dart:convert';
@@ -20,6 +21,9 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:http_parser/http_parser.dart';
+
+import 'src/turnstile_stub.dart'
+    if (dart.library.js_interop) 'src/turnstile_web.dart';
 
 const _channel = MethodChannel('supabase_app_check');
 
@@ -221,6 +225,36 @@ class DebugProvider implements AppCheckProvider {
   Future<DebugToken> attest(Uint8List challenge) async => DebugToken(token);
 }
 
+/// What [TurnstileProvider] returns: a Cloudflare Turnstile token whose
+/// `cData` is the challenge.
+final class TurnstileToken extends AppCheckAttestation {
+  /// Creates a token result.
+  const TurnstileToken(this.token);
+
+  /// The token, for Turnstile's siteverify on the server.
+  final String token;
+}
+
+/// Web: Cloudflare Turnstile. Renders a Turnstile widget with the challenge as
+/// its `cData`, above the app; it shows itself only when Cloudflare wants the
+/// visitor to interact, and is removed once it has a token, an error or 15
+/// seconds have passed.
+///
+/// It proves a real browser on one of the widget's hostnames, not your app.
+///
+/// Throws [UnsupportedError] off the web.
+class TurnstileProvider implements AppCheckProvider {
+  /// Creates the provider for the widget's [siteKey].
+  const TurnstileProvider({required this.siteKey});
+
+  /// The widget's site key, from the Cloudflare dashboard. It is public.
+  final String siteKey;
+
+  @override
+  Future<TurnstileToken> attest(Uint8List challenge) async =>
+      TurnstileToken(await turnstileToken(siteKey, utf8.decode(challenge)));
+}
+
 /// An `http.Client` that adds an App Check token in the `x-app-check` header
 /// to every request for the Supabase project's origin (scheme, host and
 /// port of `url`) and its dedicated Storage host; requests to other hosts go
@@ -239,23 +273,26 @@ class SupabaseAppCheck extends http.BaseClient {
   /// [publishableKey] (or legacy anon key) given to `Supabase.initialize`.
   ///
   /// The provider is [PlayIntegrityProvider] on Android, which needs
-  /// [cloudProjectNumber], and [AppAttestProvider] on iOS. Other platforms
-  /// get no token. [provider] replaces that choice. [httpClient] sends both
-  /// the app's requests and the exchange calls.
+  /// [cloudProjectNumber], [AppAttestProvider] on iOS, and [TurnstileProvider]
+  /// on the web when [turnstileSiteKey] is given. Other platforms, and the web
+  /// without it, get no token. [provider] replaces that choice. [httpClient]
+  /// sends both the app's requests and the exchange calls.
   ///
-  /// [appVersion] labels the backend's exchange metrics on iOS and debug
+  /// [appVersion] labels the backend's exchange metrics on iOS, web and debug
   /// (Android's comes from Google's verdict): the build number, as in
   /// package_info_plus's `buildNumber`, up to 32 of `0-9A-Za-z._+-`.
   SupabaseAppCheck.initialize({
     required String url,
     required String publishableKey,
     int? cloudProjectNumber,
+    String? turnstileSiteKey,
     AppCheckProvider? provider,
     String? appVersion,
     http.Client? httpClient,
   }) : _url = Uri.parse(url),
        _key = publishableKey,
-       _provider = provider ?? _platformProvider(cloudProjectNumber),
+       _provider =
+           provider ?? _platformProvider(cloudProjectNumber, turnstileSiteKey),
        _appVersion = appVersion,
        _inner = httpClient ?? http.Client();
 
@@ -463,6 +500,10 @@ class SupabaseAppCheck extends http.BaseClient {
             'keyId': keyId,
             'assertion': base64.encode(assertion),
           },
+          TurnstileToken(:final token) => {
+            'platform': 'web',
+            'turnstileToken': token,
+          },
           DebugToken(:final token) => {
             'platform': 'debug',
             'debugToken': token,
@@ -548,8 +589,15 @@ final class _Rejected implements Exception {
   String toString() => 'App Check exchange failed: HTTP $status $error';
 }
 
-AppCheckProvider? _platformProvider(int? cloudProjectNumber) {
-  if (kIsWeb) return null;
+AppCheckProvider? _platformProvider(
+  int? cloudProjectNumber,
+  String? turnstileSiteKey,
+) {
+  if (kIsWeb) {
+    return turnstileSiteKey == null
+        ? null
+        : TurnstileProvider(siteKey: turnstileSiteKey);
+  }
   return switch (defaultTargetPlatform) {
     TargetPlatform.android => PlayIntegrityProvider(
       cloudProjectNumber:

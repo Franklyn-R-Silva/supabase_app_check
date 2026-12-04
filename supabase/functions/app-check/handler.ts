@@ -1,7 +1,7 @@
 // The app-check Edge Function: hands out single-use challenges and exchanges a
-// Play Integrity token or an App Attest attestation/assertion bound to one (or
-// a debug token, without one) for an App Check token, or a limited-use one
-// for app_check.consume(). The HTTP contract is in
+// Play Integrity token, an App Attest attestation/assertion or a Cloudflare
+// Turnstile token bound to one (or a debug token, without one) for an App Check
+// token, or a limited-use one for app_check.consume(). The HTTP contract is in
 // the README ("Exchange Edge Function"). The database is reached through the
 // service_role-only public wrappers in supabase/app_check.sql, over PostgREST
 // rpc.
@@ -18,6 +18,7 @@ import {
   verifyAssertion,
   verifyAttestation,
 } from "../_shared/app_attest.ts";
+import { TurnstileError, verifyTurnstile } from "../_shared/turnstile.ts";
 
 /** Lifetime of an App Check token, passed to app_check_issue_token. */
 const TOKEN_TTL_SECONDS = 3600;
@@ -38,6 +39,16 @@ const MIN_DEBUG_TOKEN_LENGTH = 32;
  * lands in a table, so it is short and has only the characters versions use
  * (1.2.3+42). */
 const APP_VERSION = /^[0-9A-Za-z._+-]{1,32}$/;
+/** For Flutter web, a cross-origin caller: the browser asks before it sends
+ * apikey or JSON, and hides Date, which the client measures the token's
+ * lifetime against, unless it is exposed. */
+const CORS = {
+  "access-control-allow-origin": "*",
+  "access-control-allow-headers":
+    "authorization, x-client-info, apikey, content-type",
+  "access-control-allow-methods": "POST",
+  "access-control-expose-headers": "date",
+};
 
 let warnedNoClientIp = false;
 
@@ -49,7 +60,7 @@ const edgeRuntime = (globalThis as {
 export interface Deps {
   /** Reads a secret. Defaults to `Deno.env.get`. */
   env?: (name: string) => string | undefined;
-  /** For PostgREST and Google. Defaults to the global `fetch`. */
+  /** For PostgREST, Google and Cloudflare. Defaults to the global `fetch`. */
   fetch?: typeof globalThis.fetch;
   /** Defaults to the current time. */
   now?: Date;
@@ -79,7 +90,11 @@ class Refusal extends Error {
   }
 }
 
-const json = (status: number, body: unknown) => Response.json(body, { status });
+const json = (
+  status: number,
+  body: unknown,
+  headers: Record<string, string> = {},
+) => Response.json(body, { status, headers: { ...CORS, ...headers } });
 
 const utf8 = (s: string) => new TextEncoder().encode(s);
 const hex = (bytes: Uint8Array) =>
@@ -110,6 +125,9 @@ export async function handle(
   if (route !== "challenge" && route !== "exchange") {
     return json(404, { error: "not_found" });
   }
+  if (req.method === "OPTIONS") {
+    return new Response(null, { status: 204, headers: CORS });
+  }
   if (req.method !== "POST") return json(405, { error: "method_not_allowed" });
 
   const labels: Labels = { platform: "unknown", appVersion: "unknown" };
@@ -124,21 +142,21 @@ export async function handle(
     response = await exchange(req, env, fetch, now, labels);
     verdict = labels.platform === "debug" ? "debug" : "verified";
   } catch (error) {
-    const refusal =
-      error instanceof PlayIntegrityError || error instanceof AppAttestError
-        ? new Refusal(401, error.reason)
-        : error;
+    const refusal = error instanceof PlayIntegrityError ||
+        error instanceof AppAttestError || error instanceof TurnstileError
+      ? new Refusal(401, error.reason)
+      : error;
     if (refusal instanceof Refusal) {
       console.warn(`app-check: ${refusal.status} ${refusal.reason}`);
-      response = Response.json({ error: refusal.reason }, {
-        status: refusal.status,
-        headers: refusal.retryAfter
-          ? { "retry-after": String(refusal.retryAfter) }
-          : {},
-      });
+      response = json(
+        refusal.status,
+        { error: refusal.reason },
+        refusal.retryAfter ? { "retry-after": String(refusal.retryAfter) } : {},
+      );
       verdict = `rejected:${refusal.reason}`;
     } else {
-      // Misconfiguration, Google or the database: never the device's fault.
+      // Misconfiguration, Google, Cloudflare or the database: never the
+      // device's fault.
       // Same answer as requireAppCheck(): keep your state and retry later.
       console.error("app-check:", error);
       response = json(503, { error: "app_check_unavailable" });
@@ -195,7 +213,7 @@ async function exchange(
     }
   };
   const platform = field("platform") ?? "";
-  if (["android", "ios", "debug"].includes(platform)) {
+  if (["android", "ios", "web", "debug"].includes(platform)) {
     labels.platform = platform;
   }
   // The app's choice, checked like any exchange; anything but true is normal.
@@ -204,7 +222,7 @@ async function exchange(
 
   const issue = async (
     appId: string,
-    platform: "android" | "ios" | "debug",
+    platform: "android" | "ios" | "web" | "debug",
   ) => {
     // The app's own word, so counted only once it is verified: a rejected
     // client cannot fill the table with versions of its choosing. Android's
@@ -236,7 +254,8 @@ async function exchange(
   const challenge = field("challenge");
   if (!challenge) throw new Refusal(400, "bad_request");
 
-  // Checked first and consumed once, before Google or Apple is asked.
+  // Checked first and consumed once, before Google, Apple or Cloudflare is
+  // asked.
   const consume = async () => {
     const ok = await rpc(env, fetch, "app_check_consume_challenge", {
       p_challenge: challenge,
@@ -326,6 +345,21 @@ async function exchange(
         if (moved !== true) throw new Refusal(401, "counter_replay");
       }
       return await issue(appId, "ios");
+    }
+
+    case "web": {
+      const turnstileToken = field("turnstileToken");
+      if (!turnstileToken) throw new Refusal(400, "bad_request");
+      const turnstileSecret = secret(env, "TURNSTILE_SECRET_KEY");
+      await consume();
+      // The page's hostname, one of the widget's allowed hostnames.
+      const hostname = await verifyTurnstile({
+        token: turnstileToken,
+        secret: turnstileSecret,
+        challenge,
+        fetch,
+      });
+      return await issue(hostname, "web");
     }
 
     default:
