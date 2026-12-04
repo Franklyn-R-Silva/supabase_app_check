@@ -133,7 +133,9 @@ export async function decodeIntegrityToken(
     DecodeInput,
 ): Promise<unknown> {
   const response = await fetch(
-    `https://playintegrity.googleapis.com/v1/${packageName}:decodeIntegrityToken`,
+    `https://playintegrity.googleapis.com/v1/${
+      encodeURIComponent(packageName)
+    }:decodeIntegrityToken`,
     {
       method: "POST",
       headers: {
@@ -187,6 +189,8 @@ export function verifyVerdict({
   requiredDeviceVerdict = "MEETS_DEVICE_INTEGRITY",
   now = new Date(),
 }: VerdictInput): void {
+  // Fail closed: a missing challenge would otherwise match a token without one.
+  check(requestHash, "request_hash_mismatch");
   const {
     requestDetails: request,
     appIntegrity: app,
@@ -200,7 +204,9 @@ export function verifyVerdict({
   check(request.requestHash === requestHash, "request_hash_mismatch");
   check(now.getTime() - timestamp <= MAX_TOKEN_AGE_MS, "token_expired");
 
-  // A token decoded twice comes back UNEVALUATED, without a device verdict.
+  // Google clears the verdicts (UNEVALUATED, no device verdict) of a token
+  // decoded repeatedly, not necessarily on the second decode: the replay guard
+  // is the single-use challenge in requestHash (#12).
   check(app.appRecognitionVerdict === "PLAY_RECOGNIZED", "app_not_recognized");
   check(app.packageName === packageName, "package_mismatch");
   const digests = app.certificateSha256Digest;

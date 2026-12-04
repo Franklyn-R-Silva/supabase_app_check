@@ -117,6 +117,26 @@ Deno.test("rejects a token for another app or request", () => {
   assertFails("request_hash_mismatch", p);
 });
 
+Deno.test("fails closed without an expected request hash", () => {
+  // A challenge lookup that finds nothing must not match a token without one.
+  for (const requestHash of [undefined, ""]) {
+    const p = payload();
+    (p.requestDetails as Record<string, unknown>).requestHash = requestHash;
+    const error = assertThrows(
+      () =>
+        verifyVerdict({
+          payload: p,
+          packageName: PACKAGE,
+          certificateSha256Digest: DIGEST,
+          requestHash: requestHash as string,
+          now: NOW,
+        }),
+      PlayIntegrityError,
+    );
+    assertEquals(error.reason, "request_hash_mismatch");
+  }
+});
+
 Deno.test("rejects an old token", () => {
   const p = payload();
   p.requestDetails.timestampMillis = String(NOW.getTime() - 5 * 60_000 - 1);
@@ -130,7 +150,7 @@ Deno.test("rejects an app Google Play does not recognize", () => {
 });
 
 Deno.test("rejects a replayed token", () => {
-  // What Google returns when the same token is decoded twice.
+  // What Google returns once a token has been decoded repeatedly.
   const p = payload();
   p.appIntegrity = {
     appRecognitionVerdict: "UNEVALUATED",
@@ -158,7 +178,12 @@ const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status });
 
 /** A service account with a fresh key, and a fetch that plays Google. */
-async function fakeGoogle(decode: () => Response) {
+async function fakeGoogle(
+  decode: () => Response,
+  packageName = PACKAGE,
+  decodeUrl =
+    `https://playintegrity.googleapis.com/v1/${PACKAGE}:decodeIntegrityToken`,
+) {
   const { privateKey, publicKey } = await crypto.subtle.generateKey(
     {
       name: "RSASSA-PKCS1-v1_5",
@@ -214,10 +239,7 @@ async function fakeGoogle(decode: () => Response) {
       return json({ access_token: `token-${calls.token}`, expires_in: 3599 });
     }
     calls.decode++;
-    assertEquals(
-      url,
-      `https://playintegrity.googleapis.com/v1/${PACKAGE}:decodeIntegrityToken`,
-    );
+    assertEquals(url, decodeUrl);
     assertEquals(init?.method, "POST");
     assertEquals(
       new Headers(init?.headers).get("authorization"),
@@ -231,7 +253,7 @@ async function fakeGoogle(decode: () => Response) {
   const run = () =>
     decodeIntegrityToken({
       integrityToken: "integrity-token",
-      packageName: PACKAGE,
+      packageName,
       serviceAccount,
       fetch,
     });
@@ -245,6 +267,15 @@ Deno.test("decodes through Google and reuses the access token", async () => {
   assertEquals(await google.run(), payload());
   assertEquals(await google.run(), payload());
   assertEquals(google.calls, { token: 1, decode: 2 });
+});
+
+Deno.test("keeps the package name inside its URL path segment", async () => {
+  const google = await fakeGoogle(
+    () => json({ tokenPayloadExternal: payload() }),
+    "com.example.app/../v2?x=1#",
+    "https://playintegrity.googleapis.com/v1/com.example.app%2F..%2Fv2%3Fx%3D1%23:decodeIntegrityToken",
+  );
+  await google.run();
 });
 
 Deno.test("a token Google cannot decode is bad_token", async () => {
