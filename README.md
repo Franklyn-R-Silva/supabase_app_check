@@ -61,6 +61,28 @@ Byte inputs are raw `Uint8Array`s: decode base64 first. A failed check throws `A
 
 Tests: `tool/test_deno.sh` runs `deno test` on the `supabase/functions` folder in a throwaway `denoland/deno:2.1.4` container, the Deno version the Supabase Edge Runtime is based on (needs Docker and network access for the pinned `npm:`/`jsr:` imports).
 
+## Flutter providers
+
+An `AppCheckProvider` turns a challenge from the exchange endpoint into a platform attestation. Getting the challenge, exchanging the attestation for an App Check token and sending the `x-app-check` header come next ([#6](../../issues/6)).
+
+```dart
+final AppCheckProvider provider = Platform.isAndroid
+    ? PlayIntegrityProvider(cloudProjectNumber: 123456789012)
+    : const AppAttestProvider();
+final attestation = await provider.attest(challenge); // challenge: Uint8List
+```
+
+| Provider | How it attests | Returns |
+| --- | --- | --- |
+| `PlayIntegrityProvider(cloudProjectNumber:)` | Android, Play Integrity Standard API. `prepare()` warms the token provider up; call it at app start. `attest()` prepares it if needed, and again when Google reports it expired. The `requestHash` is the lowercase hex SHA-256 of the challenge, the value to pass to `verifyVerdict`. | `PlayIntegrityToken(token)` |
+| `AppAttestProvider()` | iOS 15+, App Attest. The first call generates a key and attests it with `clientDataHash` = SHA-256(challenge), then keeps the key id in the keychain (this device only). Later calls sign the challenge with that key; the challenge is the assertion's `clientData`. If the device lost the key (reinstall, restore), it attests a new one. Call `deleteKey()` when the backend rejects an assertion. | `AppAttestAttestation(keyId, attestationObject)` the first time, `AppAttestAssertion(keyId, assertion)` after that. `keyId` is Apple's base64 string. |
+
+Failures are `PlatformException`s. Emulators and simulators cannot attest; the debug provider ([#7](../../issues/7)) covers them.
+
+Setup: on Android, link the app to a Google Cloud project in Play Console (App integrity) and use that project's number. On iOS, add the App Attest capability to the app target: Xcode builds use Apple's development environment unless the entitlement says `production`; TestFlight and App Store builds always use production, which must match the `production` flag passed to `verifyAttestation`.
+
+Tests: `flutter test` runs the Dart side against a fake platform channel.
+
 ## License
 
 [MIT](LICENSE)
