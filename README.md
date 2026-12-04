@@ -79,6 +79,8 @@ PostgREST, Storage, Functions and Auth requests to your project now carry the `x
 
 The package depends on `http`, not on `supabase_flutter`, so it does not pin your `supabase_flutter` version (older versions name the key `anonKey`).
 
+The [example app](example) runs this setup against one table.
+
 ### One RLS policy
 
 ```sql
