@@ -17,6 +17,9 @@ const _channel = MethodChannel('supabase_app_check');
 /// App Check header and lets the backend decide.
 abstract interface class AppCheckProvider {
   /// Attests this app instance for [challenge].
+  ///
+  /// [challenge] is `utf8.encode(challenge)` of the 43-character base64url
+  /// string the exchange endpoint returns, not its base64-decoded value.
   Future<AppCheckAttestation> attest(Uint8List challenge);
 }
 

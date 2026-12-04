@@ -69,7 +69,8 @@ An `AppCheckProvider` turns a challenge from the exchange endpoint into a platfo
 final AppCheckProvider provider = Platform.isAndroid
     ? PlayIntegrityProvider(cloudProjectNumber: 123456789012)
     : const AppAttestProvider();
-final attestation = await provider.attest(challenge); // challenge: Uint8List
+// The challenge string's UTF-8 bytes, never its base64-decoded value.
+final attestation = await provider.attest(utf8.encode(challenge));
 ```
 
 | Provider | How it attests | Returns |
