@@ -150,7 +150,13 @@ export async function handle(
       console.warn(`app-check: ${refusal.status} ${refusal.reason}`);
       response = json(
         refusal.status,
-        { error: refusal.reason },
+        // Only the log and the metrics tell it apart: anyone could otherwise
+        // learn whether production takes debug tokens.
+        {
+          error: refusal.reason === "debug_disabled"
+            ? "unknown_debug_token"
+            : refusal.reason,
+        },
         refusal.retryAfter ? { "retry-after": String(refusal.retryAfter) } : {},
       );
       verdict = `rejected:${refusal.reason}`;
@@ -418,7 +424,7 @@ async function rateLimit(
   // Keyed: a plain hash of one of the 2^32 IPv4 addresses is easy to reverse.
   const key = await crypto.subtle.importKey(
     "raw",
-    utf8(secret(env, "SUPABASE_SERVICE_ROLE_KEY")),
+    utf8(serviceRoleKey(env)),
     { name: "HMAC", hash: "SHA-256" },
     false,
     ["sign"],
@@ -493,6 +499,22 @@ function secret(
   return value;
 }
 
+/** The default secret key of SUPABASE_SECRET_KEYS, else the legacy
+ * SUPABASE_SERVICE_ROLE_KEY, as requireAppCheck() picks the publishable key.
+ * Both act as service_role. */
+function serviceRoleKey(env: (name: string) => string | undefined): string {
+  const keys = env("SUPABASE_SECRET_KEYS");
+  let key: string | undefined;
+  try {
+    key = keys ? JSON.parse(keys).default : undefined;
+  } catch {
+    // Not JSON.parse's own message, which can quote the secret.
+    throw new Error("SUPABASE_SECRET_KEYS must be a JSON object");
+  }
+  // A project with no secret key yet has {} there.
+  return key || secret(env, "SUPABASE_SERVICE_ROLE_KEY");
+}
+
 function androidConfig(env: (name: string) => string | undefined) {
   const packageName = secret(env, "PLAY_INTEGRITY_PACKAGE_NAME");
   const certificateSha256Digest = secret(
@@ -535,7 +557,7 @@ function androidConfig(env: (name: string) => string | undefined) {
   };
 }
 
-/** Calls a public.app_check_* wrapper with the service role key. */
+/** Calls a public.app_check_* wrapper with serviceRoleKey(). */
 async function rpc(
   env: (name: string) => string | undefined,
   fetch: typeof globalThis.fetch,
@@ -543,12 +565,15 @@ async function rpc(
   args: Record<string, unknown>,
 ): Promise<unknown> {
   const url = secret(env, "SUPABASE_URL");
-  const key = secret(env, "SUPABASE_SERVICE_ROLE_KEY");
+  const key = serviceRoleKey(env);
   const response = await fetch(`${url}/rest/v1/rpc/${fn}`, {
     method: "POST",
     headers: {
       apikey: key,
-      authorization: `Bearer ${key}`,
+      // A secret key is not a JWT: Supabase takes it in apikey only.
+      ...(key.startsWith("sb_secret_")
+        ? {}
+        : { authorization: `Bearer ${key}` }),
       "content-type": "application/json",
     },
     body: JSON.stringify(args),

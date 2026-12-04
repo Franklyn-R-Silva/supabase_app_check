@@ -267,7 +267,7 @@ if (denied) return denied;
 Emulators, simulators and CI machines cannot pass Play Integrity or App Attest. For them, the exchange also accepts a **debug token**: a secret you generate, list in the `app-check` function's secrets and pass to the app when you build it.
 
 1. Generate one per developer or CI pipeline, 32 characters or more: `uuidgen`, or `openssl rand -base64 32`.
-2. List them, comma-separated: `supabase secrets set APP_CHECK_DEBUG_TOKENS=<token1>,<token2>`. Unset, debug is off and a debug exchange gets `401 debug_disabled`. An entry under 32 characters makes every debug exchange a 503; the log names its position, never its value.
+2. List them, comma-separated: `supabase secrets set APP_CHECK_DEBUG_TOKENS=<token1>,<token2>`. Unset, debug is off: a debug exchange gets `401 unknown_debug_token`, the same answer as for a token not on the list, so nobody learns whether debug is on; the log and the metrics say `debug_disabled`. An entry under 32 characters makes every debug exchange a 503; the log names its position, never its value.
 3. Use `DebugProvider` when the app is built with the token:
 
 ```dart
@@ -390,7 +390,7 @@ Any of them can also add `"limitedUse": true` for a [limited-use token](#limited
 | --- | --- | --- |
 | 200 | `{"token": "...", "expiresAt": "2026-12-04T13:00:00.000Z"}` | Verified. Send `token` in the `x-app-check` header until `expiresAt`, an hour later (5 minutes for a limited-use token). |
 | 400 | `{"error": "bad_request"}` | Not JSON, a missing or empty field, an unknown `platform`, invalid base64, an iOS body without exactly one of `attestation` and `assertion`, a web body without `turnstileToken`, or a debug body without `debugToken`. The challenge is not used. |
-| 401 | `{"error": "<reason>"}` | Not trusted. On Android, iOS and the web, the challenge is used up. `bad_challenge`: unknown, expired or already used. `unknown_key`: an assertion with a key this backend never stored; attest a new key (`AppAttestProvider.deleteKey()`). `counter_replay`: an assertion counter that is not higher than the stored one. Otherwise the verifier's `reason`: Play Integrity (`bad_token`, `request_hash_mismatch`, `device_not_trusted`, ...) or App Attest (`nonce_mismatch`, `bad_signature`, ...). Turnstile: `bad_token` (siteverify's `invalid-input-response`), `token_expired` (`timeout-or-duplicate`: spent, or over 5 minutes old) or `challenge_mismatch` (a `cData` other than the challenge). Debug, which has no challenge: `debug_disabled` (`APP_CHECK_DEBUG_TOKENS` is not set) or `unknown_debug_token`. |
+| 401 | `{"error": "<reason>"}` | Not trusted. On Android, iOS and the web, the challenge is used up. `bad_challenge`: unknown, expired or already used. `unknown_key`: an assertion with a key this backend never stored; attest a new key (`AppAttestProvider.deleteKey()`). `counter_replay`: an assertion counter that is not higher than the stored one. Otherwise the verifier's `reason`: Play Integrity (`bad_token`, `request_hash_mismatch`, `device_not_trusted`, ...) or App Attest (`nonce_mismatch`, `bad_signature`, ...). Turnstile: `bad_token` (siteverify's `invalid-input-response`), `token_expired` (`timeout-or-duplicate`: spent, or over 5 minutes old) or `challenge_mismatch` (a `cData` other than the challenge). Debug, which has no challenge: `unknown_debug_token`, also when `APP_CHECK_DEBUG_TOKENS` is not set (the log and the metrics say `debug_disabled` then). |
 | 404, 405 | `{"error": "not_found"}`, `{"error": "method_not_allowed"}` | Another path; a method other than `POST`. |
 | 413 | `{"error": "body_too_large"}` | A body over 32 KiB. The challenge is not used. |
 | 429 | `{"error": "rate_limited"}` | Both routes: too many requests from this address this minute. Retry after the `Retry-After` header's seconds (the rest of the minute); the challenge is not used. |
@@ -400,7 +400,7 @@ Every request is first counted against its address ([rate limit](#rate-limit-and
 
 ### Secrets
 
-`SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` are set in every Edge Function already. Set the secrets of the platforms you ship with `supabase secrets set NAME=value`:
+`SUPABASE_URL` and the project's keys are set in every Edge Function already. The function calls the database with the `default` secret key of `SUPABASE_SECRET_KEYS`, or else the legacy `SUPABASE_SERVICE_ROLE_KEY`, so it works with the legacy keys disabled. Set the secrets of the platforms you ship with `supabase secrets set NAME=value`:
 
 | Secret | Platform | Value |
 | --- | --- | --- |
@@ -426,7 +426,7 @@ Both routes are public by design, and every Android exchange with a valid challe
 > [!IMPORTANT]
 > **Where the address comes from.** The function reads `cf-connecting-ip`, which Cloudflare, in front of the Supabase platform, sets to the address the request came from, replacing anything the client sent. Supabase documents that the platform sets it on every request ([Query plans with explain()](https://supabase.com/docs/guides/api/query-plans)), but only for the Data API: **no Supabase document says it reaches Edge Functions.** `x-forwarded-for` is not used: the platform appends the real address to the value the client sent, so its first entry can be forged. Without `cf-connecting-ip` (self-hosted, `supabase functions serve`, or a platform change) the function does not rate-limit at all, verifies as usual, and logs `no cf-connecting-ip header, requests are not rate limited` once per instance: look for that line after you deploy. On a self-hosted project, trust the header only if every request goes through Cloudflare; otherwise a client can set it to anything and pick its own counter.
 
-An IPv6 device can use any address of its /64, so the limit counts the /64. The table stores an HMAC-SHA256 of the address keyed with the service role key, never the address itself (a plain hash of an IPv4 address is reversed by trying all 2^32 of them), and the hourly cleanup job deletes past minutes. Rotating the service role key starts every count again.
+An IPv6 device can use any address of its /64, so the limit counts the /64. The table stores an HMAC-SHA256 of the address keyed with the function's [secret key](#secrets), never the address itself (a plain hash of an IPv4 address is reversed by trying all 2^32 of them), and the hourly cleanup job deletes past minutes. Rotating it, or a first secret key replacing the legacy one, only starts the current minute's counts again.
 
 **Choosing the limit.** Mobile carriers put many devices behind one IPv4 address (carrier-grade NAT), and the count is per address, not per device. A device needs two requests, a challenge and an exchange, about once an hour (the token's lifetime). The default, 60 requests a minute, is 30 exchanges a minute or 1,800 an hour from one address: the per-IP rate Supabase Auth allows on its token endpoint (150 per 5 minutes, see [Auth rate limits](https://supabase.com/docs/guides/auth/rate-limits)), which your users already refresh their sessions through behind the same NATs. Raise it when the log shows `app-check: 429 rate_limited` for genuine users, for example after a push notification makes many users open the app in the same minute. Lower it if one address floods you.
 
@@ -460,7 +460,7 @@ An IPv6 device can use any address of its /64, so the limit counts the /64. The 
 | `public.app_check_consume()` | `consume()` over the Data API, for `requireAppCheck(req, { consume: true })`. Same grants as `consume()`: it can only use up the token the caller sent. |
 | `app-check-delete-expired` | An hourly pg_cron job that deletes expired tokens and challenges, the request counts of past minutes and exchange counts over 90 days old, scheduled only where pg_cron is enabled. Without pg_cron, `verified()` and `consume_challenge()` still refuse expired rows, but nothing deletes them: run the job's deletes on your own schedule. |
 
-The Edge Function calls the `public` wrappers with the service role key over PostgREST rpc (`POST /rest/v1/rpc/<name>`, which is also what supabase-js `rpc()` sends), so the `app_check` schema stays out of the Data API. The script revokes them from `anon` and `authenticated` (Supabase grants execute on new `public` functions to both by default), and they run as the caller, so even a grant to `anon` by mistake is refused by the `service_role`-only functions underneath.
+The Edge Function calls the `public` wrappers with its [secret key](#secrets) over PostgREST rpc (`POST /rest/v1/rpc/<name>`, which is also what supabase-js `rpc()` sends), so the `app_check` schema stays out of the Data API. The script revokes them from `anon` and `authenticated` (Supabase grants execute on new `public` functions to both by default), and they run as the caller, so even a grant to `anon` by mistake is refused by the `service_role`-only functions underneath.
 
 ### Flutter client
 
