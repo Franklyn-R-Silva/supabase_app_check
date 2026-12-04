@@ -954,6 +954,30 @@ void main() {
       },
     );
 
+    clockTest('a limited-use request is resent once on app_check_required, '
+        'with the same limited-use token and a new normal one', () async {
+      final backend = FakeBackend()
+        ..app = (_) =>
+            jsonResponse({'error': 'app_check_required'}, status: 401);
+      final client = appCheck(backend, FakeProvider());
+
+      final response = await client.post(
+        sendEmail,
+        headers: {'x-app-check-limited-use': 'limited-1'},
+        body: '{}',
+      );
+
+      expect(response.statusCode, 401);
+      expect(headers(backend.appRequests), ['token-1', 'token-2']);
+      expect(
+        [
+          for (final r in backend.appRequests)
+            r.headers['x-app-check-limited-use'],
+        ],
+        ['limited-1', 'limited-1'],
+      );
+    });
+
     clockTest(
       'a request with a limited-use token gets the normal token too',
       () async {

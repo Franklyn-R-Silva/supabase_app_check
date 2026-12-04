@@ -35,7 +35,7 @@
 --       if not app_check.consume() then raise ... end if;
 --     in a function called with POST (rpc), never in a GET's RLS policy:
 --     GET requests run read-only, and consume() deletes. After it returns
---     true, no error: report failure in the return value (see consume()).
+--     true, no error: report failure as one scalar value (see consume()).
 --   - Revoke: delete from app_check.tokens where app_id = '...';
 --     the debug provider's: delete from app_check.tokens where platform = 'debug';
 --   - With pg_cron, expired tokens and challenges, past minutes' request
@@ -148,9 +148,14 @@ $$;
 -- answering.
 --
 -- Once it returns true, the caller must finish without an error and report
--- failure in its return value: PostgREST rolls back a failed call, this
--- delete with it, and the token could be sent again, as many times as the
--- call fails, until it expires.
+-- failure as exactly one scalar value (boolean, text, json), never as zero
+-- rows of a setof or table function. PostgREST rolls back, this delete with
+-- it, a call that fails, and also one that returned when the client asked
+-- for a single object (Accept: application/vnd.pgrst.object+json) and got
+-- another number of rows, or sent Prefer: handling=strict, max-affected;
+-- the token could then be sent again, as many times as that happens, until
+-- it expires. It also needs PostgREST's db-tx-end left at commit, the
+-- default: with *-allow-override, Prefer: tx=rollback undoes any call.
 create or replace function app_check.consume()
 returns boolean
 language plpgsql
@@ -536,3 +541,7 @@ $$;
 
 revoke all on function public.app_check_consume() from public;
 grant execute on function public.app_check_consume() to anon, authenticated, service_role;
+
+-- Set at the top for this file only: a later migration on the same
+-- connection keeps its own.
+reset lock_timeout;

@@ -67,6 +67,7 @@ $$;
 do $$
 begin
   assert current_setting('request.headers', true) is null, 'no request yet';
+  assert current_setting('lock_timeout') = '0', 'the script resets its lock_timeout';
   assert not app_check.verified(), 'outside a request (SQL editor, cron) it is false';
 end
 $$;

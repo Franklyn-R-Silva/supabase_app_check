@@ -49,7 +49,8 @@ export interface RequireAppCheckOptions {
 }
 
 /**
- * Returns `null` when the request's `x-app-check` header holds a valid token.
+ * Returns `null` when the request's `x-app-check` header holds a valid token,
+ * or with `consume`, when `x-app-check-limited-use` holds an unused one.
  * Otherwise returns the response to send: 401 when the token is missing or
  * invalid (`app_check_required`, or `limited_use_token_required` with
  * `consume`), 503 when it cannot be checked (the client should keep its
