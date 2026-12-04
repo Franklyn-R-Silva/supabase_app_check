@@ -542,6 +542,51 @@ void main() {
       expect(headers(backend.appRequests), ['token-1', 'token-1']);
     });
 
+    clockTest('a device clock moved back drops the token', () async {
+      final backend = FakeBackend();
+      final client = appCheck(backend, FakeProvider());
+      await client.get(todos); // token-1, until 13:00 on both clocks
+
+      // At 13:10 the clock reads 11:10: it was set back two hours.
+      now = now.subtract(const Duration(minutes: 50));
+      await client.get(todos);
+
+      expect(headers(backend.appRequests), ['token-1', 'token-2']);
+    });
+
+    clockTest('a device clock moved back ends the backoff', () async {
+      final backend = FakeBackend();
+      final client = appCheck(backend, FakeProvider([platformError('-2')]));
+      now = now.add(const Duration(days: 1)); // the clock is a day ahead
+      await client.get(todos); // fails: next try in 30 s, on that clock
+
+      now = now.subtract(const Duration(days: 1)); // and is set right
+      await client.get(todos);
+
+      expect(headers(backend.appRequests), [null, 'token-1']);
+    });
+
+    clockTest('offline: backs off 30 s each time, without growing', () async {
+      final backend = FakeBackend()..offline = true;
+      final client = appCheck(backend, FakeProvider());
+      for (var i = 0; i < 7; i++) {
+        for (var j = 0; j < 2; j++) {
+          await expectLater(
+            client.get(todos),
+            throwsA(isA<http.ClientException>()),
+          );
+        }
+        now = now.add(const Duration(seconds: 30));
+      }
+
+      backend.offline = false;
+      await client.get(todos);
+
+      // One challenge per 30 s: the second request of each pair backs off.
+      expect(backend.challenges, hasLength(8));
+      expect(headers(backend.appRequests).last, 'token-1');
+    });
+
     clockTest('a failed attestation sends no header and backs off', () async {
       final backend = FakeBackend();
       final provider = FakeProvider([platformError('-2'), platformError('-2')]);
@@ -752,6 +797,51 @@ void main() {
         'token-4',
         'token-4',
       ]);
+    });
+
+    clockTest('requests rejected together step the backoff once', () async {
+      final backend = FakeBackend()
+        ..app = (_) =>
+            jsonResponse({'error': 'app_check_required'}, status: 401);
+      final client = appCheck(backend, FakeProvider());
+
+      await Future.wait([for (var i = 0; i < 7; i++) client.get(todos)]);
+      expect(backend.exchanges, hasLength(2));
+      now = now.add(const Duration(seconds: 30));
+      await client.get(todos); // token-2 rejected; the 30 s backoff is over
+
+      expect(backend.exchanges, hasLength(3));
+      expect(headers(backend.appRequests).skip(14), ['token-2', 'token-3']);
+    });
+
+    clockTest('the resend keeps the caller abort trigger', () async {
+      final backend = FakeBackend();
+      var calls = 0;
+      backend.app = (_) => calls++ == 0
+          ? jsonResponse({'error': 'app_check_required'}, status: 401)
+          : jsonResponse({'sent': true});
+      final sent = RecordingClient(backend.client);
+      final abort = Completer<void>().future;
+
+      await SupabaseAppCheck.initialize(
+        url: projectUrl,
+        publishableKey: anonKey,
+        provider: FakeProvider(),
+        httpClient: sent,
+      ).send(http.AbortableRequest('POST', sendEmail, abortTrigger: abort));
+
+      final [_, resent] = [
+        for (final r in sent.requests)
+          if (r.url == sendEmail) r,
+      ];
+      expect(
+        resent,
+        isA<http.Abortable>().having(
+          (r) => r.abortTrigger,
+          'trigger',
+          same(abort),
+        ),
+      );
     });
 
     clockTest('does not resend an upload, whose body is a stream', () async {
@@ -997,10 +1087,14 @@ class FakeBackend {
   http.Response Function(http.Request request) app = (_) =>
       jsonResponse(<Object>[]);
 
+  /// Whether every call fails as on a device with no network.
+  var offline = false;
+
   var _tokens = 0;
 
   late final client = MockClient((request) async {
     requests.add(request);
+    if (offline) throw http.ClientException('offline', request.url);
     return switch (request.url.path) {
       '/functions/v1/app-check/challenge' => jsonResponse({
         'challenge': 'challenge-${challenges.length}',
@@ -1055,6 +1149,21 @@ class FakeProvider implements AppAttestProvider {
 
   @override
   Future<void> deleteKey() async => deletes++;
+}
+
+/// Sends through [inner] and keeps each request as the caller built it, which
+/// [MockClient] does not (it hands its handler a copy).
+class RecordingClient extends http.BaseClient {
+  RecordingClient(this.inner);
+
+  final http.Client inner;
+  final requests = <http.BaseRequest>[];
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) {
+    requests.add(request);
+    return inner.send(request);
+  }
 }
 
 /// Attests once the test completes the call's gate, one gate per call.

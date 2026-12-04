@@ -138,7 +138,8 @@ const _integrityTokenProviderInvalid = '-19';
 /// iOS: App Attest. The first call generates and attests a key and keeps its
 /// id in the keychain; later calls return assertions signed with that key.
 ///
-/// Calls must not overlap: the caller refreshes one token at a time.
+/// Calls must not overlap: the caller runs one at a time, unless one takes
+/// longer than its 15 seconds.
 class AppAttestProvider implements AppCheckProvider {
   /// Creates the provider.
   const AppAttestProvider();
@@ -238,7 +239,9 @@ final class TurnstileToken extends AppCheckAttestation {
 /// Web: Cloudflare Turnstile. Renders a Turnstile widget with the challenge as
 /// its `cData`, above the app; it shows itself only when Cloudflare wants the
 /// visitor to interact, and is removed once it has a token or 15 seconds have
-/// passed. Turnstile retries a failed run by itself in that time.
+/// passed. Turnstile retries a failed run by itself in that time, except after
+/// an error Cloudflare does not retry (such as a wrong site key or domain, or
+/// a wrong device clock), which fails at once.
 ///
 /// It proves a real browser on one of the widget's hostnames, not your app.
 ///
@@ -264,12 +267,13 @@ class TurnstileProvider implements AppCheckProvider {
 /// five minutes before it expires. Concurrent requests share one refresh.
 /// When no token can be had (attestation or exchange failed, or took longer
 /// than 15 seconds), the request goes out without the header and the backend
-/// decides; refreshes then back off from 30 seconds up to 32 minutes. They
-/// also back off when the backend rejects a fresh token too. Exchanges run
-/// one at a time, 15 seconds at most each, so a refresh queued behind
-/// [getLimitedUseToken] exchanges waits for them first. A request that
-/// already has an `x-app-check` header, such as one carrying a
-/// [getLimitedUseToken] token, goes out as it is.
+/// decides; refreshes then back off from 30 seconds up to 32 minutes, though
+/// a network error does not lengthen it. They also back off when the backend
+/// rejects a fresh token too. Exchanges run one at a time, so a refresh
+/// queued behind [getLimitedUseToken] exchanges waits for them first; one that
+/// times out after 15 seconds is no longer waited for, though its attestation
+/// may still be running. A request that already has an `x-app-check` header,
+/// such as one carrying a [getLimitedUseToken] token, goes out as it is.
 class SupabaseAppCheck extends http.BaseClient {
   /// Creates the client for the Supabase project at [url], with the same
   /// [publishableKey] (or legacy anon key) given to `Supabase.initialize`.
@@ -325,8 +329,9 @@ class SupabaseAppCheck extends http.BaseClient {
   // exchange, or the backoff would never grow past 30 seconds.
   var _rejections = 0;
 
-  // Every exchange, refresh or limited-use, waits for the one before it:
-  // provider calls must not overlap (AppAttestProvider).
+  // Every exchange, refresh or limited-use, waits for the one before it, or
+  // its timeout: provider calls must not overlap (AppAttestProvider), but a
+  // hung one must not hold back every later exchange.
   Future<void> _lastExchange = Future.value();
 
   /// The current App Check token, or `null` when none could be obtained.
@@ -336,15 +341,14 @@ class SupabaseAppCheck extends http.BaseClient {
   Future<String?> getToken() async {
     if (_provider == null) return null;
     final now = clock.now();
-    final token = _token;
+    var token = _token;
+    // A device clock moved back since the token came makes it look younger.
+    if (token != null && now.isBefore(token.receivedAt)) token = null;
     if (token != null && now.isBefore(token.refreshAt)) return token.value;
     final valid = token != null && now.isBefore(token.expiresAt)
         ? token.value
         : null;
-    final retryAt = _retryAt;
-    if (_refreshing == null && retryAt != null && now.isBefore(retryAt)) {
-      return valid;
-    }
+    if (_refreshing == null && _backingOff) return valid;
     final refreshing = _refreshing ??= _refresh();
     return valid ?? await refreshing;
   }
@@ -381,10 +385,11 @@ class SupabaseAppCheck extends http.BaseClient {
     if (request.headers.containsKey(_header)) return _inner.send(request);
     final url = request.url;
     // A token sent to another host could be replayed against this project.
-    // shortcut: dart:io keeps x-app-check when it follows a redirect to
-    // another origin (it strips only auth and cookie headers), so a function
-    // that redirects off-site leaks a token valid for up to 1 h; revisit if a
-    // function must redirect off-site: follow redirects here, drop the header.
+    // shortcut: dart:io and browsers' fetch keep x-app-check when they follow
+    // a redirect to another origin (they strip only auth and cookie headers),
+    // so a function that redirects off-site leaks a token valid for up to 1 h;
+    // revisit if a function must redirect off-site: follow redirects here (on
+    // the web, with redirect: manual), drop the header.
     final token =
         url.scheme == _url.scheme &&
             (url.host == _url.host || url.host == _storageHost) &&
@@ -403,8 +408,9 @@ class SupabaseAppCheck extends http.BaseClient {
     );
     if (!rejectedAgain) {
       _rejections = 0;
-    } else {
-      // Exchanging again per request would drain the attestation quota.
+    } else if (!_backingOff) {
+      // Exchanging again per request would drain the attestation quota. One
+      // step however many requests were rejected at once.
       _backOff(_rejections++);
     }
     return retried;
@@ -446,6 +452,16 @@ class SupabaseAppCheck extends http.BaseClient {
   void _backOff(int failures) =>
       _retryAt = clock.now().add(Duration(seconds: 30 << min(failures, 6)));
 
+  // A _retryAt further ahead than the longest backoff was set before the
+  // device clock moved back.
+  bool get _backingOff {
+    final now = clock.now();
+    final retryAt = _retryAt;
+    return retryAt != null &&
+        now.isBefore(retryAt) &&
+        !retryAt.isAfter(now.add(_maxBackOff));
+  }
+
   Future<String?> _refresh() async {
     try {
       final token = _token = await _serially(() => _exchange(_provider!));
@@ -453,7 +469,8 @@ class SupabaseAppCheck extends http.BaseClient {
       return token.value;
     } catch (error) {
       // Backing off keeps a broken device from spending Play Integrity quota.
-      _backOff(_failures++);
+      // An offline device never reached Google: its backoff does not grow.
+      _backOff(error is http.ClientException ? _failures : _failures++);
       developer.log(
         'App Check token refresh failed',
         name: 'supabase_app_check',
@@ -546,6 +563,7 @@ class SupabaseAppCheck extends http.BaseClient {
     final early = lifetime < _refreshEarly * 2 ? lifetime ~/ 2 : _refreshEarly;
     return (
       value: response.json['token'] as String,
+      receivedAt: now,
       refreshAt: now.add(lifetime - early),
       expiresAt: now.add(lifetime),
     );
@@ -576,8 +594,14 @@ class SupabaseAppCheck extends http.BaseClient {
 const _header = 'x-app-check';
 const _refreshEarly = Duration(minutes: 5);
 const _timeout = Duration(seconds: 15);
+const _maxBackOff = Duration(seconds: 30 << 6);
 
-typedef _Token = ({String value, DateTime refreshAt, DateTime expiresAt});
+typedef _Token = ({
+  String value,
+  DateTime receivedAt,
+  DateTime refreshAt,
+  DateTime expiresAt,
+});
 typedef _Response = ({Map<String, Object?> json, Map<String, String> headers});
 
 /// A non-200 answer from the exchange function.
@@ -624,9 +648,17 @@ bool _isAppCheckRequired(List<int> body) {
   }
 }
 
-/// A copy of [request] that can be sent again.
+/// A copy of [request] that can be sent again, and aborted as it could
+/// (functions_client sends [http.AbortableRequest]s).
 http.Request _copy(http.Request request) =>
-    http.Request(request.method, request.url)
+    http.AbortableRequest(
+        request.method,
+        request.url,
+        abortTrigger: switch (request) {
+          http.Abortable(:final abortTrigger) => abortTrigger,
+          _ => null,
+        },
+      )
       ..headers.addAll(request.headers)
       ..bodyBytes = request.bodyBytes
       ..followRedirects = request.followRedirects

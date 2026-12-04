@@ -11,6 +11,18 @@ const _api =
 // The client gives up on the exchange after 15 s; the widget goes with it.
 const _timeout = Duration(seconds: 15);
 
+// The errors Cloudflare marks "Retry: No": waiting cannot help.
+// https://developers.cloudflare.com/turnstile/troubleshooting/client-side-errors/error-codes/
+const _noRetry = {
+  '110100',
+  '110110',
+  '110200',
+  '200100',
+  '400020',
+  '400021',
+  '400070',
+};
+
 @JS('turnstile')
 external _Turnstile? get _turnstile;
 
@@ -65,15 +77,21 @@ Future<String> turnstileToken(String siteKey, String cData) async {
         }).toJS
         // Turnstile retries by itself (retry: auto) and calls this on every
         // failure; returning nothing leaves the error to it, so only the
-        // timeout ends the attempt.
+        // timeout or an error it does not retry ends the attempt.
         ..['error-callback'] = ((JSAny? code) {
           error = code;
+          if (_noRetry.contains('$code') && !token.isCompleted) {
+            token.completeError(Exception('Turnstile error $code'));
+          }
         }).toJS,
     );
     return await token.future.timeout(
       _timeout,
-      onTimeout: () =>
-          throw TimeoutException('No Turnstile token, last error $error'),
+      onTimeout: () => throw TimeoutException(
+        error == null
+            ? 'No Turnstile token'
+            : 'No Turnstile token, last error $error',
+      ),
     );
   } finally {
     // Cleanup must neither lose the token nor leave the container behind.
