@@ -165,11 +165,69 @@ Deno.serve(async (req) => {
 | Status | Body | When | What the client should do |
 | --- | --- | --- | --- |
 | 401 | `{"error":"app_check_required"}` | No token, or one that was never issued, has expired or was revoked. | Get a new token. |
+| 401 | `{"error":"limited_use_token_required"}` | With `{ consume: true }`: no token, or not an unused, unexpired [limited-use token](#limited-use-tokens-for-sensitive-calls). | Get a new limited-use token. |
 | 503 | `{"error":"app_check_unavailable"}` | The token could not be checked: database or network down, `app_check.sql` not installed. | Keep the token and retry later. |
 
 The token is checked by `app_check.verified()` itself, through `public.app_check_verified()` over the Data API, with `SUPABASE_URL` and the project's publishable key (`SUPABASE_PUBLISHABLE_KEYS`, or the legacy `SUPABASE_ANON_KEY`), which every Edge Function already has: no database driver and no extra secret.
 
 Valid tokens are cached in each function instance for 60 seconds (by the token's SHA-256, at most 1000 of them), so an instance checks each token in Postgres once a minute instead of on every request. The cost: **a token you revoke, or one that expires, can still pass for up to 60 seconds** in an instance that checked it just before. Invalid tokens are never cached.
+
+### Limited-use tokens for sensitive calls
+
+A normal token works for an hour, so one copied off a genuine device can be replayed until it expires. For a call where that matters (sign-up, a payment, redeeming a coupon), send a **limited-use token**: a new token for that one call, which the backend uses up.
+
+Keep the `SupabaseAppCheck` you pass to `Supabase.initialize`, get a token right before the call, and send it in that call's `x-app-check` header. The client leaves a header you set as it is:
+
+```dart
+final appCheck = SupabaseAppCheck.initialize(
+  url: supabaseUrl,
+  publishableKey: supabaseKey,
+  cloudProjectNumber: 123456789012,
+);
+await Supabase.initialize(
+  url: supabaseUrl,
+  publishableKey: supabaseKey,
+  httpClient: appCheck,
+);
+
+// Later, for the sensitive call:
+final token = await appCheck.getLimitedUseToken();
+if (token == null) return; // none could be had: the backend would refuse
+await Supabase.instance.client
+    .rpc('redeem_coupon', params: {'p_code': code})
+    .setHeader('x-app-check', token);
+// Or an Edge Function:
+// functions.invoke('pay', headers: {'x-app-check': token}, body: ...)
+```
+
+In Postgres, the function the app calls uses it up with `app_check.consume()`:
+
+```sql
+create function public.redeem_coupon(p_code text)
+returns void
+language plpgsql
+as $$
+begin
+  if not app_check.consume() then
+    raise exception 'limited-use App Check token required' using errcode = '42501';
+  end if;
+  -- ...
+end;
+$$;
+```
+
+In an Edge Function, pass `consume: true`:
+
+```ts
+const denied = await requireAppCheck(req, { consume: true });
+if (denied) return denied;
+```
+
+- **Only where a write is allowed.** `consume()` deletes the token's row, so it works in functions called with POST: `rpc()` as is, and Edge Functions through `requireAppCheck(req, { consume: true })`, which calls `public.app_check_consume()` with POST. It does **not** work in an RLS policy on a `select`, or in an `rpc()` with `get: true`: PostgREST runs GET requests in read-only transactions, where `consume()` fails with `cannot execute DELETE in a read-only transaction` (25006) instead of answering.
+- **Once.** `consume()` returns true for an unexpired limited-use token in the request's `x-app-check` header and deletes it in the same statement, so of two concurrent calls with one token only one gets true. It returns false for anything else, a normal token included, which it leaves as it is. `verified()` and the plain `requireAppCheck(req)` refuse limited-use tokens: there, one could be replayed for as long as it lives.
+- **5 minutes.** The exchange issues it after the same attestation as a normal token, with `"limitedUse": true` ([HTTP contract](#http-contract)). Each one costs an attestation and an exchange: a Play Integrity decode from your daily quota, and two requests against the [rate limit](#rate-limit-and-the-play-integrity-quota). Ask for one per sensitive call, not per request.
+- **Refusals.** `requireAppCheck(req, { consume: true })` asks Postgres every time, never its cache, and answers `401 {"error":"limited_use_token_required"}` for a missing, normal, used, expired or unknown token. The client does not resend that request: get a new limited-use token. A 503 may come after Postgres used the token up, so get a new one before you retry.
+- It stops a used token from being replayed. A token copied before the app uses it still works once.
 
 ### Debug provider
 
@@ -254,7 +312,7 @@ Then enforce one table or function at a time, starting with what abuse costs you
 
 - **A rooted device that passes the device verdict you require.** `MEETS_BASIC_INTEGRITY` admits devices with an unlocked bootloader or no certification, so lowering `PLAY_INTEGRITY_DEVICE_VERDICT` to it lets them in. Google recommends Play Integrity as one signal of an anti-abuse strategy, not the only one.
 - **A compromised user account.** App Check says the request comes from your app, not who is using it: the session and your policies on `auth.uid()` still decide what a user can do. Auth's own endpoints (sign-up, sign-in) never call `verified()`, so App Check does not protect them.
-- **A token replayed within its lifetime.** A token is a bearer token, valid for 1 hour and bound to neither the device nor the request. Anyone who copies one off a genuine device, or runs a genuine device to hand tokens to scripts, can use it until it expires, and for up to 60 seconds more through `requireAppCheck()`'s cache. Deleting it ends it at once in RLS. Limited-use tokens for sensitive calls are [#17](../../issues/17).
+- **A token replayed within its lifetime.** A token is a bearer token, valid for 1 hour and bound to neither the device nor the request. Anyone who copies one off a genuine device, or runs a genuine device to hand tokens to scripts, can use it until it expires, and for up to 60 seconds more through `requireAppCheck()`'s cache. Deleting it ends it at once in RLS. For sensitive calls, use [limited-use tokens](#limited-use-tokens-for-sensitive-calls), which the call uses up.
 - **Anyone holding a debug token** mints tokens from any machine, and they pass every policy. See [Debug provider](#debug-provider) for keeping and revoking them.
 - **Redirects.** `dart:io` keeps `x-app-check` when it follows a redirect to another origin (it drops only `Authorization`, `Cookie` and similar headers), and it follows redirects for `GET` and `HEAD`, and a `303` for `POST`. An Edge Function called through this client that redirects to a third-party URL hands that site a token valid for up to an hour. Do not redirect off-site from functions this client calls; return the URL in the body instead.
 - **Rate limiting without `cf-connecting-ip`.** The exchange's rate limit counts per client address, taken from the `cf-connecting-ip` header. No Supabase document says that header reaches Edge Functions; without it, nothing is limited ([details](#rate-limit-and-the-play-integrity-quota)). Even with it, an attacker with many addresses can spend your Play Integrity quota.
@@ -266,7 +324,7 @@ Then enforce one table or function at a time, starting with what abuse costs you
 | --- | --- | --- |
 | Providers | Play Integrity, App Attest, DeviceCheck, reCAPTCHA Enterprise, custom, debug | Play Integrity (Standard API), App Attest, debug |
 | Token | A JWT checked by signature; 1 hour by default, configurable from 30 minutes to 7 days | A random string checked in Postgres by its hash; 1 hour; revoked with a `delete` |
-| Limited-use tokens | Yes (replay protection, beta) | Not yet ([#17](../../issues/17)) |
+| Limited-use tokens | Yes (replay protection, beta) | Yes: `getLimitedUseToken()`, used up by `app_check.consume()` or `requireAppCheck(req, { consume: true })`, only in calls that can write |
 | Web | reCAPTCHA Enterprise | Not yet ([#18](../../issues/18)) |
 | Enforced in | A switch per Google service (Firestore, Realtime Database, Cloud Storage, Auth in preview, callable Cloud Functions and more), and the Admin SDK or a JWT library in your own backend | RLS policies (`app_check.verified()`) and `requireAppCheck()` in Edge Functions; Storage and Realtime unknown ([#15](../../issues/15)) |
 
@@ -289,11 +347,13 @@ Both routes of [`supabase/functions/app-check`](supabase/functions/app-check) ar
 
 Any of them can add `"appVersion": "42"`, the app's build number, for the [metrics](#before-enforcing). It is optional and never refused: anything but 1 to 32 of `0-9A-Za-z._+-` is counted as `unknown`. Android ignores it and counts the `versionCode` from Google's verdict.
 
+Any of them can also add `"limitedUse": true` for a [limited-use token](#limited-use-tokens-for-sensitive-calls): valid 5 minutes, and accepted only by `app_check.consume()`. Anything but `true` gets a normal token.
+
 `keyId`, `attestation` and `assertion` are standard base64 (`+` and `/`, not base64url); `keyId` is the string `generateKey` returns. These are the `PlayIntegrityToken`, `AppAttestAttestation` and `AppAttestAssertion` of the [Flutter providers](#flutter-client), with the bytes base64-encoded.
 
 | Status | Body | When |
 | --- | --- | --- |
-| 200 | `{"token": "...", "expiresAt": "2026-12-04T13:00:00.000Z"}` | Verified. Send `token` in the `x-app-check` header until `expiresAt`, an hour later. |
+| 200 | `{"token": "...", "expiresAt": "2026-12-04T13:00:00.000Z"}` | Verified. Send `token` in the `x-app-check` header until `expiresAt`, an hour later (5 minutes for a limited-use token). |
 | 400 | `{"error": "bad_request"}` | Not JSON, a missing or empty field, an unknown `platform`, invalid base64, an iOS body without exactly one of `attestation` and `assertion`, or a debug body without `debugToken`. The challenge is not used. |
 | 401 | `{"error": "<reason>"}` | Not trusted. On Android and iOS, the challenge is used up. `bad_challenge`: unknown, expired or already used. `unknown_key`: an assertion with a key this backend never stored; attest a new key (`AppAttestProvider.deleteKey()`). `counter_replay`: an assertion counter that is not higher than the stored one. Otherwise the verifier's `reason`: Play Integrity (`bad_token`, `request_hash_mismatch`, `device_not_trusted`, ...) or App Attest (`nonce_mismatch`, `bad_signature`, ...). Debug, which has no challenge: `debug_disabled` (`APP_CHECK_DEBUG_TOKENS` is not set) or `unknown_debug_token`. |
 | 404, 405 | `{"error": "not_found"}`, `{"error": "method_not_allowed"}` | Another path; a method other than `POST`. |
@@ -343,9 +403,10 @@ An IPv6 device can use any address of its /64, so the limit counts the /64. The 
 | Object | What it is |
 | --- | --- |
 | `app_check` schema | Holds everything below. |
-| `app_check.tokens` | Issued tokens: the sha256 of each token, `app_id`, `platform` (`android`, `ios` or `debug`), `created_at`, `expires_at`. No access for `anon`, `authenticated` or `service_role`. |
-| `app_check.issue_token(app_id, platform, ttl default '1 hour')` | Stores a new token and returns it, the only time it is visible. `service_role` only, for the Edge Function. |
-| `app_check.verified()` | `stable`, returns true when the request's `x-app-check` header holds a token that was issued and has not expired. `anon` and `authenticated` can call it. |
+| `app_check.tokens` | Issued tokens: the sha256 of each token, `app_id`, `platform` (`android`, `ios` or `debug`), `created_at`, `expires_at`, `limited_use`. No access for `anon`, `authenticated` or `service_role`. |
+| `app_check.issue_token(app_id, platform, ttl default '1 hour', limited_use default false)` | Stores a new token and returns it, the only time it is visible. With `limited_use`, a token only `consume()` accepts. `service_role` only, for the Edge Function. |
+| `app_check.verified()` | `stable`, returns true when the request's `x-app-check` header holds a token that was issued, has not expired and is not limited-use. `anon` and `authenticated` can call it. |
+| `app_check.consume()` | `volatile`, returns true once when the request's `x-app-check` header holds an unexpired limited-use token, and deletes it in the same statement; false otherwise, leaving a normal token as it is. Fails with 25006 in a read-only transaction (GET requests). `anon`, `authenticated` and `service_role` can call it. |
 | `app_check.challenges` | Single-use challenges: the sha256 of each one and `expires_at`. No access for `anon`, `authenticated` or `service_role`. |
 | `app_check.issue_challenge()` | Stores a new challenge, valid for 5 minutes, and returns it. `service_role` only. |
 | `app_check.consume_challenge(challenge)` | True the first time for an issued, unexpired challenge, false otherwise; checking and deleting is one statement, so it works once even under concurrent calls. `service_role` only. |
@@ -358,8 +419,9 @@ An IPv6 device can use any address of its /64, so the limit counts the /64. The 
 | `app_check.exchange_counts` | Exchanges per `hour`, `platform`, `app_version` and `verdict`, for [Before enforcing](#before-enforcing). No access for `anon`, `authenticated` or `service_role`. |
 | `app_check.count_exchange(platform, app_version, verdict)` | Counts one exchange in the current hour and returns that hour's count for its labels, in one statement. `service_role` only. |
 | `app_check.exchange_metrics` | A view of `exchange_counts` with each count's `percent` of its hour and platform, to read in Studio. `security_invoker`, and no access for `anon`, `authenticated` or `service_role`. |
-| `public.app_check_issue_token(p_app_id, p_platform, p_ttl)`, `public.app_check_issue_challenge()`, `public.app_check_consume_challenge(p_challenge)`, `public.app_check_store_app_attest_key(p_key_id, p_app_id, p_public_key)`, `public.app_check_app_attest_key(p_key_id)`, `public.app_check_update_app_attest_counter(p_key_id, p_counter)`, `public.app_check_count_request(p_ip_hash)`, `public.app_check_count_exchange(p_platform, p_app_version, p_verdict)` | Thin wrappers over the functions above, for the Edge Function. `service_role` only. |
+| `public.app_check_issue_token(p_app_id, p_platform, p_ttl, p_limited_use)`, `public.app_check_issue_challenge()`, `public.app_check_consume_challenge(p_challenge)`, `public.app_check_store_app_attest_key(p_key_id, p_app_id, p_public_key)`, `public.app_check_app_attest_key(p_key_id)`, `public.app_check_update_app_attest_counter(p_key_id, p_counter)`, `public.app_check_count_request(p_ip_hash)`, `public.app_check_count_exchange(p_platform, p_app_version, p_verdict)` | Thin wrappers over the functions above, for the Edge Function. `service_role` only. |
 | `public.app_check_verified()` | `verified()` over the Data API, for [`requireAppCheck()`](#require-app-check-in-your-edge-functions). Same grants as `verified()`: it only says whether the token the caller sent is valid. |
+| `public.app_check_consume()` | `consume()` over the Data API, for `requireAppCheck(req, { consume: true })`. Same grants as `consume()`: it can only use up the token the caller sent. |
 | `app-check-delete-expired` | An hourly pg_cron job that deletes expired tokens and challenges, the request counts of past minutes and exchange counts over 90 days old, scheduled only where pg_cron is enabled. Without pg_cron, `verified()` and `consume_challenge()` still refuse expired rows, but nothing deletes them: run the job's deletes on your own schedule. |
 
 The Edge Function calls the `public` wrappers with the service role key over PostgREST rpc (`POST /rest/v1/rpc/<name>`, which is also what supabase-js `rpc()` sends), so the `app_check` schema stays out of the Data API. The script revokes them from `anon` and `authenticated` (Supabase grants execute on new `public` functions to both by default), and they run as the caller, so even a grant to `anon` by mistake is refused by the `service_role`-only functions underneath.
@@ -374,6 +436,7 @@ The Edge Function calls the `public` wrappers with the service role key over Pos
 - **Failures never block the app:** if attestation or the exchange fails, or takes longer than 15 seconds, the request goes out without the header and the backend decides. Refreshes then back off (30 seconds, doubling up to 32 minutes), so a device that cannot attest does not spend the Play Integrity quota. `401 unknown_key` deletes the App Attest key and attests a new one, once; every other failure, including `503 app_check_unavailable`, keeps the key.
 - **Rejected token:** a `401 {"error":"app_check_required"}` (what `requireAppCheck` answers) drops the token, gets a new one and sends the request again, once. If the new token is rejected too, refreshes back off as after a failure, so each request does not cost an exchange. Only requests with a buffered body are sent again; a multipart or streamed upload gets the 401. A `503 app_check_unavailable` keeps the token and is not sent again.
 - `getToken()` returns the current token, or `null`, for your own calls to the same project.
+- `getLimitedUseToken()` attests and exchanges for a new [limited-use token](#limited-use-tokens-for-sensitive-calls) on every call and returns it, or `null`. It is never kept or sent by the client, and its failures do not hold back the normal token's refreshes. A request that already has an `x-app-check` header goes out as it is and is not sent again on a 401. Exchanges, normal and limited-use, run one at a time, as `AppAttestProvider` needs.
 - **App version:** pass `appVersion:` your build number (`PackageInfo.buildNumber` if the app already uses package_info_plus) to label the [exchange metrics](#before-enforcing) on iOS and debug; without it they count as `unknown`. The package does not read it itself, which would take package_info_plus or more platform code. Android's comes from Google's verdict.
 
 An `AppCheckProvider` turns a challenge from the exchange endpoint into a platform attestation. `SupabaseAppCheck` calls it for you; use a provider directly only if you call the exchange endpoint yourself.

@@ -299,6 +299,51 @@ Deno.test("android: a rejected verdict is 401 with its reason", async () => {
   assert(logs.includes("app-check: 401 bad_token"));
 });
 
+Deno.test("limitedUse: true gets a single-use token for 5 minutes, after the same checks", async () => {
+  const { db, google, challenge, call } = backend();
+  const exchange = (c: string, limitedUse: unknown) => {
+    google.payload = verdict(c);
+    return call("exchange", {
+      platform: "android",
+      challenge: c,
+      integrityToken: "t",
+      limitedUse,
+    });
+  };
+
+  const c = challenge();
+  assertEquals(await exchange(c, true), {
+    status: 200,
+    body: {
+      token: "token-1",
+      expiresAt: new Date(NOW.getTime() + 300_000).toISOString(),
+    },
+  });
+  // Its challenge is used up like any other.
+  assertEquals(await exchange(c, true), {
+    status: 401,
+    body: { error: "bad_challenge" },
+  });
+  // Anything but true is a normal token.
+  for (const limitedUse of ["true", 1, null]) {
+    assertEquals(await exchange(challenge(), limitedUse), {
+      status: 200,
+      body: TOKEN(db.tokens.length),
+    });
+  }
+  const normal = {
+    p_app_id: PACKAGE,
+    p_platform: "android",
+    p_ttl: "3600 seconds",
+  };
+  assertEquals(db.tokens, [
+    { ...normal, p_ttl: "300 seconds", p_limited_use: true },
+    normal,
+    normal,
+    normal,
+  ]);
+});
+
 // --- iOS ----------------------------------------------------------------------
 
 const DEV_CHALLENGE = new TextDecoder().decode(DEV.challenge);

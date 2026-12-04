@@ -731,6 +731,84 @@ void main() {
       expect(backend.exchanges, hasLength(1));
     });
 
+    clockTest(
+      'getLimitedUseToken: a new token each call, never kept or sent',
+      () async {
+        final backend = FakeBackend();
+        final client = appCheck(backend, FakeProvider());
+        await client.get(todos); // token-1, the normal one
+
+        expect(await client.getLimitedUseToken(), 'token-2');
+        expect(await client.getLimitedUseToken(), 'token-3');
+        await client.get(todos);
+
+        expect(await client.getToken(), 'token-1');
+        expect(headers(backend.appRequests), ['token-1', 'token-1']);
+        expect(backend.challenges, hasLength(3));
+        expect(
+          [
+            for (final call in backend.exchanges)
+              jsonDecode(call.body)['limitedUse'],
+          ],
+          [null, true, true],
+        );
+      },
+    );
+
+    clockTest(
+      'getLimitedUseToken: a failure is null, with no backoff',
+      () async {
+        final backend = FakeBackend();
+        final client = appCheck(backend, FakeProvider([platformError('-2')]));
+
+        expect(await client.getLimitedUseToken(), isNull);
+        await client.get(todos); // not held back by that failure
+
+        expect(headers(backend.appRequests), ['token-1']);
+      },
+    );
+
+    clockTest(
+      'a limited-use exchange waits for the refresh in flight',
+      () async {
+        final backend = FakeBackend();
+        final provider = GatedProvider();
+        final client = appCheck(backend, provider);
+
+        final token = client.getToken();
+        final limited = client.getLimitedUseToken();
+        await pumpEventQueue();
+        expect(provider.gates, hasLength(1)); // the second has not started
+        provider.gates.single.complete();
+        await pumpEventQueue();
+        expect(provider.gates, hasLength(2));
+        provider.gates.last.complete();
+
+        expect(await token, 'token-1');
+        expect(await limited, 'token-2');
+      },
+    );
+
+    clockTest(
+      'a request with its own x-app-check goes out as it is, never resent',
+      () async {
+        final backend = FakeBackend()
+          ..app = (_) =>
+              jsonResponse({'error': 'app_check_required'}, status: 401);
+        final client = appCheck(backend, FakeProvider());
+
+        final response = await client.post(
+          sendEmail,
+          headers: {'X-App-Check': 'limited-1'},
+          body: '{}',
+        );
+
+        expect(response.statusCode, 401);
+        expect(headers(backend.appRequests), ['limited-1']);
+        expect(backend.exchanges, isEmpty);
+      },
+    );
+
     test('a hung attestation gives up after 15 s; the request still goes', () {
       fakeAsync((async) {
         final backend = FakeBackend();
@@ -938,6 +1016,19 @@ class FakeProvider implements AppAttestProvider {
 
   @override
   Future<void> deleteKey() async => deletes++;
+}
+
+/// Attests once the test completes the call's gate, one gate per call.
+class GatedProvider implements AppCheckProvider {
+  final gates = <Completer<void>>[];
+
+  @override
+  Future<AppCheckAttestation> attest(Uint8List challenge) async {
+    final gate = Completer<void>();
+    gates.add(gate);
+    await gate.future;
+    return const PlayIntegrityToken('integrity');
+  }
 }
 
 class HungProvider implements AppCheckProvider {

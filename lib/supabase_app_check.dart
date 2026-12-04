@@ -231,7 +231,9 @@ class DebugProvider implements AppCheckProvider {
 /// When no token can be had (attestation or exchange failed, or took longer
 /// than 15 seconds), the request goes out without the header and the backend
 /// decides; refreshes then back off from 30 seconds up to 32 minutes. They
-/// also back off when the backend rejects a fresh token too.
+/// also back off when the backend rejects a fresh token too. A request that
+/// already has an `x-app-check` header, such as one carrying a
+/// [getLimitedUseToken] token, goes out as it is.
 class SupabaseAppCheck extends http.BaseClient {
   /// Creates the client for the Supabase project at [url], with the same
   /// [publishableKey] (or legacy anon key) given to `Supabase.initialize`.
@@ -284,6 +286,10 @@ class SupabaseAppCheck extends http.BaseClient {
   // exchange, or the backoff would never grow past 30 seconds.
   var _rejections = 0;
 
+  // Every exchange, refresh or limited-use, waits for the one before it:
+  // provider calls must not overlap (AppAttestProvider).
+  Future<void> _lastExchange = Future.value();
+
   /// The current App Check token, or `null` when none could be obtained.
   ///
   /// Starts a refresh when the token is about to expire; a caller waits for
@@ -304,8 +310,36 @@ class SupabaseAppCheck extends http.BaseClient {
     return valid ?? await refreshing;
   }
 
+  /// A new limited-use token, or `null` when none could be obtained.
+  ///
+  /// It is for one call to a backend that uses it up: an RPC that calls
+  /// `app_check.consume()`, or an Edge Function that calls
+  /// `requireAppCheck(req, { consume: true })`. Send it yourself, in the
+  /// `x-app-check` header of that call; this client leaves a header you set
+  /// as it is. Each call attests and exchanges again, so call it only for
+  /// those calls: the token is never kept, and [getToken] never returns it.
+  Future<String?> getLimitedUseToken() async {
+    final provider = _provider;
+    if (provider == null) return null;
+    try {
+      return (await _serially(
+        () => _exchange(provider, limitedUse: true),
+      )).value;
+    } catch (error) {
+      developer.log(
+        'App Check limited-use token failed',
+        name: 'supabase_app_check',
+        error: error,
+      );
+      return null;
+    }
+  }
+
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) async {
+    // The caller's own token, such as a limited-use one: neither replaced
+    // nor resent with another.
+    if (request.headers.containsKey(_header)) return _inner.send(request);
     final url = request.url;
     // A token sent to another host could be replayed against this project.
     // shortcut: dart:io keeps x-app-check when it follows a redirect to
@@ -375,7 +409,7 @@ class SupabaseAppCheck extends http.BaseClient {
 
   Future<String?> _refresh() async {
     try {
-      final token = _token = await _exchange(_provider!).timeout(_timeout);
+      final token = _token = await _serially(() => _exchange(_provider!));
       _failures = 0;
       return token.value;
     } catch (error) {
@@ -392,9 +426,16 @@ class SupabaseAppCheck extends http.BaseClient {
     }
   }
 
+  Future<_Token> _serially(Future<_Token> Function() exchange) {
+    final result = _lastExchange.then((_) => exchange().timeout(_timeout));
+    _lastExchange = result.then((_) {}, onError: (_) {});
+    return result;
+  }
+
   Future<_Token> _exchange(
     AppCheckProvider provider, {
     bool keyDeleted = false,
+    bool limitedUse = false,
   }) async {
     // A debug token is bound to no challenge, so none is asked for.
     final challenge = provider is DebugProvider
@@ -406,6 +447,7 @@ class SupabaseAppCheck extends http.BaseClient {
       response = await _post('exchange', {
         'challenge': ?challenge,
         'appVersion': ?_appVersion,
+        if (limitedUse) 'limitedUse': true,
         ...switch (attestation) {
           PlayIntegrityToken(:final token) => {
             'platform': 'android',
@@ -437,7 +479,7 @@ class SupabaseAppCheck extends http.BaseClient {
       }
       // The backend never stored this key: attest a new one, once.
       await provider.deleteKey();
-      return _exchange(provider, keyDeleted: true);
+      return _exchange(provider, keyDeleted: true, limitedUse: limitedUse);
     }
 
     // The lifetime is measured on the server's clock, so a device clock that
@@ -466,7 +508,7 @@ class SupabaseAppCheck extends http.BaseClient {
     );
   }
 
-  Future<_Response> _post(String route, [Map<String, String>? body]) async {
+  Future<_Response> _post(String route, [Map<String, Object>? body]) async {
     final response = await _inner.post(
       Uri.parse('$_url/functions/v1/app-check/$route'),
       headers: {

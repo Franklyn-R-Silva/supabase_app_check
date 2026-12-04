@@ -106,6 +106,30 @@ begin
 end
 $$;
 
+\echo '== upgrade from before limited-use tokens: the column is added, the old issue_token dropped'
+alter table app_check.tokens drop column limited_use;
+drop function app_check.issue_token(text, text, interval, boolean);
+drop function public.app_check_issue_token(text, text, interval, boolean);
+create function app_check.issue_token(p_app_id text, p_platform text, p_ttl interval default '1 hour')
+returns text language sql as $$ select 'old' $$;
+create function public.app_check_issue_token(p_app_id text, p_platform text, p_ttl interval default '1 hour')
+returns text language sql as $$ select 'old' $$;
+\ir ../app_check.sql
+
+do $$
+begin
+  assert (select count(*) from pg_proc where proname in ('issue_token', 'app_check_issue_token')) = 2,
+         'one issue_token and one wrapper, the new ones';
+  assert (select attnotnull from pg_attribute
+           where attrelid = 'app_check.tokens'::regclass and attname = 'limited_use'),
+         'tokens has limited_use again';
+  perform test.act_as('service_role');
+  assert public.app_check_issue_token('com.example.app', 'android') <> 'old',
+         'a call without p_limited_use is not ambiguous';
+  perform test.act_as('postgres');
+end
+$$;
+
 \echo '== permissions'
 do $$
 declare
@@ -114,7 +138,7 @@ declare
   tbl  text;
   priv text;
 begin
-  foreach fn in array array['app_check.issue_token(text, text, interval)',
+  foreach fn in array array['app_check.issue_token(text, text, interval, boolean)',
                             'app_check.issue_challenge()',
                             'app_check.consume_challenge(text)',
                             'app_check.store_app_attest_key(bytea, text, bytea)',
@@ -122,7 +146,7 @@ begin
                             'app_check.update_app_attest_counter(bytea, bigint)',
                             'app_check.count_request(bytea)',
                             'app_check.count_exchange(text, text, text)',
-                            'public.app_check_issue_token(text, text, interval)',
+                            'public.app_check_issue_token(text, text, interval, boolean)',
                             'public.app_check_issue_challenge()',
                             'public.app_check_consume_challenge(text)',
                             'public.app_check_store_app_attest_key(bytea, text, bytea)',
@@ -135,6 +159,13 @@ begin
       assert not has_function_privilege(who, fn, 'execute'), who || ' cannot run ' || fn;
     end loop;
   end loop;
+  foreach who in array array['anon', 'authenticated', 'service_role'] loop
+    assert has_function_privilege(who, 'app_check.consume()', 'execute'), who || ' runs consume()';
+    assert has_function_privilege(who, 'public.app_check_consume()', 'execute'), who || ' runs app_check_consume()';
+  end loop;
+  assert not has_function_privilege('public', 'app_check.consume()', 'execute'), 'public cannot run consume()';
+  assert not has_function_privilege('public', 'public.app_check_consume()', 'execute'),
+         'public cannot run app_check_consume()';
   foreach who in array array['anon', 'authenticated'] loop
     assert has_function_privilege(who, 'app_check.verified()', 'execute'), who || ' runs verified()';
     foreach tbl in array array['app_check.tokens', 'app_check.challenges', 'app_check.app_attest_keys',
@@ -198,11 +229,11 @@ $$;
 \echo '== the public wrappers run as the caller: granting one to anon by mistake gives nothing'
 do $$
 begin
-  grant execute on function public.app_check_issue_token(text, text, interval) to anon;
+  grant execute on function public.app_check_issue_token(text, text, interval, boolean) to anon;
   perform test.act_as('anon');
   perform test.expect_error($q$select public.app_check_issue_token('com.example.app', 'android')$q$, '42501');
   perform test.act_as('postgres');
-  revoke execute on function public.app_check_issue_token(text, text, interval) from anon;
+  revoke execute on function public.app_check_issue_token(text, text, interval, boolean) from anon;
 end
 $$;
 
@@ -382,6 +413,102 @@ begin
   -- The second starts before the first commits and waits for its row lock.
   select pid into v_pid from dblink('second', 'select pg_backend_pid()') as t(pid int);
   perform dblink_send_query('second', v_consume);
+  for i in 1..500 loop
+    exit when cardinality(pg_blocking_pids(v_pid)) > 0;
+    perform pg_sleep(0.01);
+  end loop;
+  assert cardinality(pg_blocking_pids(v_pid)) > 0, 'the second consume waits for the first';
+
+  perform dblink_exec('first', 'commit');
+  assert not (select ok from dblink_get_result('second') as t(ok boolean)), 'the second consume';
+  perform dblink_disconnect('first');
+  perform dblink_disconnect('second');
+end
+$$;
+
+\echo '== limited-use tokens: consume() accepts each once, verified() never'
+do $$
+declare
+  v_normal  text := app_check.issue_token('com.example.app', 'android');
+  v_limited text;
+  v_expired text;
+begin
+  perform test.act_as('service_role');
+  v_limited := public.app_check_issue_token('com.example.app', 'ios', interval '5 minutes', true);
+  v_expired := public.app_check_issue_token('com.example.app', 'ios', interval '5 minutes', true);
+  perform test.act_as('postgres');
+  assert (select count(*) from app_check.tokens
+           where token_hash = sha256(convert_to(v_limited, 'UTF8'))
+             and limited_use and expires_at = now() + interval '5 minutes') = 1,
+         'one limited-use row, valid for 5 minutes';
+  assert not (select limited_use from app_check.tokens where token_hash = sha256(convert_to(v_normal, 'UTF8'))),
+         'tokens are not limited-use by default';
+  update app_check.tokens set expires_at = now() - interval '1 second'
+   where token_hash = sha256(convert_to(v_expired, 'UTF8'));
+
+  perform test.act_as('anon', test.headers(v_limited));
+  assert not app_check.verified(), 'verified() refuses a limited-use token';
+  -- Refused values first: they must not use up the real one.
+  perform test.act_as('anon', test.headers(v_normal));
+  assert not app_check.consume(), 'a normal token';
+  assert app_check.verified(), 'the normal token is left as it is';
+  perform test.act_as('anon', test.headers(v_expired));
+  assert not app_check.consume(), 'an expired limited-use token';
+  perform test.act_as('anon', test.headers(rpad('forged', 43, '_')));
+  assert not app_check.consume(), 'a forged token';
+  perform test.act_as('anon', test.headers(encode(sha256(convert_to(v_limited, 'UTF8')), 'hex')));
+  assert not app_check.consume(), 'the stored hash is not a token';
+  perform test.act_as('anon', '{"accept": "*/*"}');
+  assert not app_check.consume(), 'no x-app-check header';
+  perform test.act_as('anon', '{"x-app-check": ');
+  assert not app_check.consume(), 'request.headers not JSON';
+  perform test.act_as('anon');
+  assert not app_check.consume(), 'request.headers empty';
+
+  -- A GET request, which PostgREST runs read-only: an error, not an answer.
+  perform test.act_as('anon', test.headers(v_limited));
+  begin
+    perform set_config('transaction_read_only', 'on', true);
+    perform app_check.consume();
+    raise exception 'consume() answered in a read-only transaction';
+  exception when read_only_sql_transaction then
+    null;
+  end;
+
+  perform test.act_as('authenticated', test.headers(v_limited));
+  assert app_check.consume(), 'the limited-use token, the first time';
+  assert not app_check.consume(), 'the same token, a second time';
+  perform test.act_as('postgres');
+  assert not exists (select 1 from app_check.tokens where token_hash = sha256(convert_to(v_limited, 'UTF8'))),
+         'its row is gone';
+end
+$$;
+
+\echo '== two concurrent consumes of one limited-use token: only the first gets true'
+do $$
+declare
+  v_conn    text := format('host=127.0.0.1 dbname=%s user=%s', current_database(), current_user);
+  v_limited text;
+  v_pid     int;
+  c         text;
+begin
+  perform dblink_connect('first', v_conn);
+  perform dblink_connect('second', v_conn);
+  -- Issued and committed on its own connection, so both sessions see it.
+  select t into v_limited
+    from dblink('first', $q$select app_check.issue_token('com.example.app', 'android', '5 minutes', true)$q$)
+      as r(t text);
+  -- Both requests carry it, as PostgREST would set it.
+  foreach c in array array['first', 'second'] loop
+    perform dblink_exec(c, format('set request.headers = %L', test.headers(v_limited)));
+    perform dblink_exec(c, 'set role anon');
+  end loop;
+
+  perform dblink_exec('first', 'begin');
+  assert (select ok from dblink('first', 'select app_check.consume()') as t(ok boolean)), 'the first consume';
+
+  select pid into v_pid from dblink('second', 'select pg_backend_pid()') as t(pid int);
+  perform dblink_send_query('second', 'select app_check.consume()');
   for i in 1..500 loop
     exit when cardinality(pg_blocking_pids(v_pid)) > 0;
     perform pg_sleep(0.01);
@@ -680,6 +807,22 @@ begin
    where token_hash = sha256(convert_to(v_token, 'UTF8'));
   perform test.act_as('anon', test.headers(v_token));
   assert not public.app_check_verified(), 'expired token';
+  perform test.act_as('postgres');
+end
+$$;
+
+\echo '== app_check_consume(): consume() over the Data API, for requireAppCheck(req, { consume: true })'
+do $$
+declare
+  v_limited text := app_check.issue_token('com.example.app', 'android', interval '5 minutes', true);
+begin
+  assert (select provolatile from pg_proc where oid = 'public.app_check_consume()'::regprocedure) = 'v',
+         'app_check_consume() is volatile';
+  assert not (select prosecdef from pg_proc where oid = 'public.app_check_consume()'::regprocedure),
+         'app_check_consume() runs as the caller';
+  perform test.act_as('anon', test.headers(v_limited));
+  assert public.app_check_consume(), 'the limited-use token, the first time';
+  assert not public.app_check_consume(), 'a second time';
   perform test.act_as('postgres');
 end
 $$;
