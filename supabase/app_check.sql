@@ -23,7 +23,8 @@
 --       rpc('app_check_issue_token', { p_app_id: 'com.example.app',
 --         p_platform: 'android' }) after verifying it: the token, once; the
 --         app sends it in the x-app-check header; with p_limited_use: true,
---         a single-use token for app_check.consume();
+--         a single-use token for app_check.consume(), which the app sends
+--         in x-app-check-limited-use, next to its normal token;
 --       rpc('app_check_count_exchange', { p_platform, p_app_version,
 --         p_verdict }) after each exchange, for the metrics.
 --   - Before enforcing: select * from app_check.exchange_metrics (Studio).
@@ -33,7 +34,8 @@
 --   - Sensitive calls require a limited-use token, used up by the call:
 --       if not app_check.consume() then raise ... end if;
 --     in a function called with POST (rpc), never in a GET's RLS policy:
---     GET requests run read-only, and consume() deletes.
+--     GET requests run read-only, and consume() deletes. After it returns
+--     true, no error: report failure as one scalar value (see consume()).
 --   - Revoke: delete from app_check.tokens where app_id = '...';
 --     the debug provider's: delete from app_check.tokens where platform = 'debug';
 --   - With pg_cron, expired tokens and challenges, past minutes' request
@@ -42,6 +44,10 @@
 --     rows and old request counts are never read again, but nothing deletes
 --     them: run the deletes in the
 --     'app-check-delete-expired' job below on your own schedule.
+
+-- Re-running this on a live database: the alters and enables below take
+-- locks every verified() query would queue behind. Fail instead of waiting.
+set lock_timeout = '5s';
 
 create schema if not exists app_check;
 grant usage on schema app_check to anon, authenticated, service_role;
@@ -132,12 +138,24 @@ begin
 end;
 $$;
 
--- True once when the request's x-app-check header holds an unexpired
--- limited-use token, which it deletes; false for anything else, including
--- every later call and a normal token (left as it is). The check is the
--- delete itself, one statement, as in consume_challenge(). A delete needs a
--- read-write transaction: in a GET request, which PostgREST runs read-only,
--- it fails with 25006 instead of answering.
+-- True once when the request's x-app-check-limited-use header holds an
+-- unexpired limited-use token, which it deletes; false for anything else,
+-- including every later call and a normal token (left as it is). Its own
+-- header, so the normal token stays in x-app-check for verified() in the
+-- same call. The check is the delete itself, one statement, as in
+-- consume_challenge(). A delete needs a read-write transaction: in a GET
+-- request, which PostgREST runs read-only, it fails with 25006 instead of
+-- answering.
+--
+-- Once it returns true, the caller must finish without an error and report
+-- failure as exactly one scalar value (boolean, text, json), never as zero
+-- rows of a setof or table function. PostgREST rolls back, this delete with
+-- it, a call that fails, and also one that returned when the client asked
+-- for a single object (Accept: application/vnd.pgrst.object+json) and got
+-- another number of rows, or sent Prefer: handling=strict, max-affected;
+-- the token could then be sent again, as many times as that happens, until
+-- it expires. It also needs PostgREST's db-tx-end left at commit, the
+-- default: with *-allow-override, Prefer: tx=rollback undoes any call.
 create or replace function app_check.consume()
 returns boolean
 language plpgsql
@@ -149,7 +167,7 @@ declare
   v_token text;
 begin
   begin
-    v_token := current_setting('request.headers', true)::jsonb ->> 'x-app-check';
+    v_token := current_setting('request.headers', true)::jsonb ->> 'x-app-check-limited-use';
   exception when data_exception then
     return false;
   end;
@@ -509,7 +527,9 @@ revoke all on function public.app_check_verified() from public;
 grant execute on function public.app_check_verified() to anon, authenticated, service_role;
 
 -- What requireAppCheck(req, { consume: true }) calls: consume() over the Data
--- API, with POST, so in a read-write transaction. Same grants as consume().
+-- API, with POST, so in a read-write transaction, with the
+-- x-app-check-limited-use header the function forwards. Same grants as
+-- consume().
 create or replace function public.app_check_consume()
 returns boolean
 language sql
@@ -521,3 +541,7 @@ $$;
 
 revoke all on function public.app_check_consume() from public;
 grant execute on function public.app_check_consume() to anon, authenticated, service_role;
+
+-- Set at the top for this file only: a later migration on the same
+-- connection keeps its own.
+reset lock_timeout;

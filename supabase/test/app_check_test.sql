@@ -34,9 +34,11 @@ begin
 end
 $$;
 
--- The request.headers PostgREST sets for a request carrying p_token.
-create function test.headers(p_token text) returns text language sql immutable as $$
-  select jsonb_build_object('accept', '*/*', 'x-app-check', p_token)::text
+-- The request.headers PostgREST sets for a request carrying p_token in
+-- x-app-check and p_limited in x-app-check-limited-use; a null one is left out.
+create function test.headers(p_token text, p_limited text default null) returns text language sql immutable as $$
+  select jsonb_strip_nulls(jsonb_build_object('accept', '*/*', 'x-app-check', p_token,
+                                              'x-app-check-limited-use', p_limited))::text
 $$;
 
 create function test.expect_error(p_sql text, p_state text) returns void language plpgsql as $$
@@ -65,6 +67,7 @@ $$;
 do $$
 begin
   assert current_setting('request.headers', true) is null, 'no request yet';
+  assert current_setting('lock_timeout') = '0', 'the script resets its lock_timeout';
   assert not app_check.verified(), 'outside a request (SQL editor, cron) it is false';
 end
 $$;
@@ -427,7 +430,7 @@ begin
 end
 $$;
 
-\echo '== limited-use tokens: consume() accepts each once, verified() never'
+\echo '== limited-use tokens: consume() accepts each once from x-app-check-limited-use, verified() never'
 do $$
 declare
   v_normal  text := app_check.issue_token('com.example.app', 'android');
@@ -450,24 +453,26 @@ begin
   perform test.act_as('anon', test.headers(v_limited));
   assert not app_check.verified(), 'verified() refuses a limited-use token';
   -- Refused values first: they must not use up the real one.
-  perform test.act_as('anon', test.headers(v_normal));
+  assert not app_check.consume(), 'a limited-use token in x-app-check';
+  perform test.act_as('anon', test.headers(null, v_normal));
   assert not app_check.consume(), 'a normal token';
+  perform test.act_as('anon', test.headers(v_normal));
   assert app_check.verified(), 'the normal token is left as it is';
-  perform test.act_as('anon', test.headers(v_expired));
+  perform test.act_as('anon', test.headers(null, v_expired));
   assert not app_check.consume(), 'an expired limited-use token';
-  perform test.act_as('anon', test.headers(rpad('forged', 43, '_')));
+  perform test.act_as('anon', test.headers(null, rpad('forged', 43, '_')));
   assert not app_check.consume(), 'a forged token';
-  perform test.act_as('anon', test.headers(encode(sha256(convert_to(v_limited, 'UTF8')), 'hex')));
+  perform test.act_as('anon', test.headers(null, encode(sha256(convert_to(v_limited, 'UTF8')), 'hex')));
   assert not app_check.consume(), 'the stored hash is not a token';
-  perform test.act_as('anon', '{"accept": "*/*"}');
-  assert not app_check.consume(), 'no x-app-check header';
-  perform test.act_as('anon', '{"x-app-check": ');
+  perform test.act_as('anon', test.headers(v_normal));
+  assert not app_check.consume(), 'no x-app-check-limited-use header';
+  perform test.act_as('anon', '{"x-app-check-limited-use": ');
   assert not app_check.consume(), 'request.headers not JSON';
   perform test.act_as('anon');
   assert not app_check.consume(), 'request.headers empty';
 
   -- A GET request, which PostgREST runs read-only: an error, not an answer.
-  perform test.act_as('anon', test.headers(v_limited));
+  perform test.act_as('anon', test.headers(null, v_limited));
   begin
     perform set_config('transaction_read_only', 'on', true);
     perform app_check.consume();
@@ -476,9 +481,12 @@ begin
     null;
   end;
 
-  perform test.act_as('authenticated', test.headers(v_limited));
+  -- What the app sends: its normal token, and the limited-use one next to it.
+  perform test.act_as('authenticated', test.headers(v_normal, v_limited));
+  assert app_check.verified(), 'verified() accepts the normal token in the same request';
   assert app_check.consume(), 'the limited-use token, the first time';
   assert not app_check.consume(), 'the same token, a second time';
+  assert app_check.verified(), 'the normal token still works';
   perform test.act_as('postgres');
   assert not exists (select 1 from app_check.tokens where token_hash = sha256(convert_to(v_limited, 'UTF8'))),
          'its row is gone';
@@ -501,7 +509,7 @@ begin
       as r(t text);
   -- Both requests carry it, as PostgREST would set it.
   foreach c in array array['first', 'second'] loop
-    perform dblink_exec(c, format('set request.headers = %L', test.headers(v_limited)));
+    perform dblink_exec(c, format('set request.headers = %L', test.headers(null, v_limited)));
     perform dblink_exec(c, 'set role anon');
   end loop;
 
@@ -520,6 +528,77 @@ begin
   assert not (select ok from dblink_get_result('second') as t(ok boolean)), 'the second consume';
   perform dblink_disconnect('first');
   perform dblink_disconnect('second');
+end
+$$;
+
+\echo '== a sensitive call: verified() still works in it, and only an error after consume() keeps the token'
+create table public.coupons (code text primary key, redeemed boolean not null default false);
+alter table public.coupons enable row level security;
+create policy "anyone" on public.coupons to anon using (true);
+create policy "app check" on public.coupons as restrictive to anon using ((select app_check.verified()));
+insert into public.coupons values ('RIGHT');
+
+-- The README's recipe, without auth.uid(): after consume(), failure is a
+-- return value.
+create function public.redeem_coupon(p_code text) returns boolean language plpgsql as $$
+begin
+  if not app_check.consume() then
+    raise exception 'limited-use App Check token required' using errcode = '42501';
+  end if;
+  update public.coupons set redeemed = true where code = p_code and not redeemed;
+  return found;
+end
+$$;
+
+-- What the README warns against: an error after consume().
+create function public.redeem_coupon_raising(p_code text) returns void language plpgsql as $$
+begin
+  if not public.redeem_coupon(p_code) then
+    raise exception 'invalid coupon';
+  end if;
+end
+$$;
+
+-- The README's way out of an error the body cannot avoid: catch it.
+create function public.add_coupon(p_code text) returns boolean language plpgsql as $$
+begin
+  if not app_check.consume() then
+    raise exception 'limited-use App Check token required' using errcode = '42501';
+  end if;
+  begin
+    insert into public.coupons (code) values (p_code);
+    return true;
+  exception when others then
+    return false;
+  end;
+end
+$$;
+
+do $$
+declare
+  v_normal text := app_check.issue_token('com.example.app', 'android');
+  v_limited text[] := array(select app_check.issue_token('com.example.app', 'android', interval '5 minutes', true)
+                              from generate_series(1, 3));
+begin
+  -- expect_error rolls the call back, as PostgREST does a failed RPC. P0001,
+  -- not 42501: both calls got past consume() with the same token.
+  perform test.act_as('anon', test.headers(v_normal, v_limited[1]));
+  perform test.expect_error($q$select public.redeem_coupon_raising('GUESS1')$q$, 'P0001');
+  perform test.expect_error($q$select public.redeem_coupon_raising('GUESS2')$q$, 'P0001');
+
+  assert not public.redeem_coupon('GUESS3'), 'a wrong code is false';
+  perform test.expect_error($q$select public.redeem_coupon('RIGHT')$q$, '42501');
+
+  perform test.act_as('anon', test.headers(v_normal, v_limited[2]));
+  assert public.redeem_coupon('RIGHT'), 'the right code, under a policy that needs verified()';
+
+  perform test.act_as('anon', test.headers(v_normal, v_limited[3]));
+  assert not public.add_coupon('RIGHT'), 'a duplicate code is false, not an error';
+  perform test.expect_error($q$select public.add_coupon('OTHER')$q$, '42501');
+
+  perform test.act_as('postgres');
+  assert (select redeemed from public.coupons where code = 'RIGHT'), 'redeemed';
+  assert (select count(*) from public.coupons) = 1, 'nothing added';
 end
 $$;
 
@@ -821,7 +900,7 @@ begin
          'app_check_consume() is volatile';
   assert not (select prosecdef from pg_proc where oid = 'public.app_check_consume()'::regprocedure),
          'app_check_consume() runs as the caller';
-  perform test.act_as('anon', test.headers(v_limited));
+  perform test.act_as('anon', test.headers(null, v_limited));
   assert public.app_check_consume(), 'the limited-use token, the first time';
   assert not public.app_check_consume(), 'a second time';
   perform test.act_as('postgres');
