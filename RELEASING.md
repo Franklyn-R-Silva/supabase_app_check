@@ -12,7 +12,14 @@ stored secret).
 pub.dev only enables automated publishing for a package that already exists,
 so the first version goes up by hand.
 
-1. **Publish the first version by hand.** In one commit, set `version: 0.1.0`
+1. **Create the GitHub environment, before any tag is pushed.** *Settings >
+   Environments > New environment* `pub.dev`. Under *Deployment branches and
+   tags*, choose *Selected branches and tags* and add a **tag** rule `v*`, so
+   only a run on a version tag can use it. A workflow that names an
+   environment that does not exist creates it without any rule, so the first
+   tag push must not come before this.
+
+2. **Publish the first version by hand.** In one commit, set `version: 0.1.0`
    in `pubspec.yaml` and rename `## Unreleased` in `CHANGELOG.md` to
    `## 0.1.0`. Merge it, then from a clean checkout of `main`:
 
@@ -21,19 +28,29 @@ so the first version goes up by hand.
    flutter pub publish
    ```
 
-   A `v0.1.0` tag is optional. If you push one, its Release run fails at
-   `publish`, because 0.1.0 is already on pub.dev; that one red run is
-   expected.
+3. **Tag it.** The README sends users to the `vX.Y.Z` tag for the SQL file and
+   the Edge Function that match their version, so 0.1.0 needs its tag:
 
-2. **Enable automated publishing.**
-   - On pub.dev, open `https://pub.dev/packages/supabase_app_check/admin`,
-     *Automated publishing*, *Enable publishing from GitHub Actions*:
-     repository `Franklyn-R-Silva/supabase_app_check`, tag pattern
-     `v{{version}}`. Tick *Require GitHub Actions environment* and enter
-     `pub.dev`.
-   - On GitHub, *Settings > Environments > New environment* `pub.dev`. Under
-     *Deployment branches and tags*, choose *Selected branches and tags* and
-     add a **tag** rule `v*`, so only a run on a version tag can use it.
+   ```sh
+   git switch main && git pull
+   git tag v0.1.0
+   git push origin v0.1.0
+   ```
+
+   Its Release run fails at `publish`, because 0.1.0 is already on pub.dev;
+   that one red run is expected. `verify` and `ci` must pass.
+
+4. **Move the package to the verified publisher.** On
+   `https://pub.dev/packages/supabase_app_check`, *Admin* tab, enter
+   `devfrs.com` and click *Transfer to Publisher*. It needs an account that is
+   an uploader of the package and an admin of `devfrs.com`, and it cannot be
+   undone.
+
+5. **Enable automated publishing.** On
+   `https://pub.dev/packages/supabase_app_check/admin`, *Automated
+   publishing*, *Enable publishing from GitHub Actions*: repository
+   `Franklyn-R-Silva/supabase_app_check`, tag pattern `v{{version}}`. Tick
+   *Require GitHub Actions environment* and enter `pub.dev`.
 
 ## Every release after that
 

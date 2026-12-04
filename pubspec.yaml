@@ -1,11 +1,13 @@
 name: supabase_app_check
 description: >-
-  App Check for Supabase: Play Integrity and App Attest attestations verified
-  by an Edge Function and enforced in RLS policies.
+  App Check for Supabase: Play Integrity, App Attest and, on the web,
+  Cloudflare Turnstile, verified by an Edge Function and enforced in RLS.
 version: 0.1.0-dev
 homepage: https://devfrs.com
 repository: https://github.com/Franklyn-R-Silva/supabase_app_check
 issue_tracker: https://github.com/Franklyn-R-Silva/supabase_app_check/issues
+funding:
+  - https://github.com/sponsors/Franklyn-R-Silva
 topics:
   - supabase
   - security
@@ -14,13 +16,17 @@ topics:
   - app-attest
 
 environment:
-  sdk: ^3.8.0
-  flutter: ">=3.32.0"
+  # Built-in Kotlin (android/build.gradle.kts) needs Flutter 3.44, and the
+  # FlutterFramework package (ios/.../Package.swift) Flutter 3.41.
+  sdk: ^3.12.0
+  flutter: ">=3.44.0"
 
 dependencies:
   clock: ^1.1.0
   crypto: ^3.0.6
   flutter:
+    sdk: flutter
+  flutter_web_plugins:
     sdk: flutter
   http: ^1.5.0
   http_parser: ^4.0.0
@@ -39,3 +45,6 @@ flutter:
         pluginClass: SupabaseAppCheckPlugin
       ios:
         pluginClass: SupabaseAppCheckPlugin
+      web:
+        pluginClass: SupabaseAppCheckWeb
+        fileName: supabase_app_check_web.dart

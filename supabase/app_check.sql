@@ -148,14 +148,15 @@ $$;
 -- answering.
 --
 -- Once it returns true, the caller must finish without an error and report
--- failure as exactly one scalar value (boolean, text, json), never as zero
--- rows of a setof or table function. PostgREST rolls back, this delete with
--- it, a call that fails, and also one that returned when the client asked
--- for a single object (Accept: application/vnd.pgrst.object+json) and got
--- another number of rows, or sent Prefer: handling=strict, max-affected;
--- the token could then be sent again, as many times as that happens, until
--- it expires. It also needs PostgREST's db-tx-end left at commit, the
--- default: with *-allow-override, Prefer: tx=rollback undoes any call.
+-- failure as exactly one scalar value (boolean, text, json), never a setof
+-- or table function, even one returning one row. PostgREST rolls back, this
+-- delete with it, a call that fails, and also one that returned when the
+-- client asked for a single object (Accept: application/vnd.pgrst.object+json)
+-- and got another number of rows, or sent Prefer: handling=strict,
+-- max-affected; the token could then be sent again, as many times as that
+-- happens, until it expires. It also needs PostgREST's db-tx-end left at
+-- commit, the default: with *-allow-override, Prefer: tx=rollback undoes any
+-- call.
 create or replace function app_check.consume()
 returns boolean
 language plpgsql

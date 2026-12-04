@@ -293,13 +293,12 @@ class SupabaseAppCheck extends http.BaseClient {
     int? cloudProjectNumber,
     String? turnstileSiteKey,
     AppCheckProvider? provider,
-    String? appVersion,
+    this._appVersion,
     http.Client? httpClient,
   }) : _url = Uri.parse(url),
        _key = publishableKey,
        _provider =
            provider ?? _platformProvider(cloudProjectNumber, turnstileSiteKey),
-       _appVersion = appVersion,
        _inner = httpClient ?? http.Client();
 
   final Uri _url;
