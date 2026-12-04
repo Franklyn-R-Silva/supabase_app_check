@@ -25,7 +25,7 @@ any request, x-app-check: <token>  -------------------------------> RLS: (select
 2. **Attestation.** The app binds the challenge into a platform attestation: a Play Integrity token whose `requestHash` is the challenge's SHA-256, or an App Attest attestation (a new key) or assertion (an attested key) over it. On the web, a Cloudflare Turnstile token whose `cData` is the challenge.
 3. **Exchange.** The function consumes the challenge, verifies the attestation (with Google's `decodeIntegrityToken` and the verdict, or Apple's certificate chain and the key's counter) and returns an App Check token valid for one hour.
 4. **`x-app-check`.** `SupabaseAppCheck`, the `http.Client` you pass to `Supabase.initialize`, sends the token in the `x-app-check` header and gets a new one 5 minutes before it expires.
-5. **RLS.** `app_check.verified()` reads the header from PostgREST's `request.headers` and looks the token up, so a policy can require it: `using ((select app_check.verified()) and ...)`. [`requireAppCheck()`](#require-app-check-in-your-edge-functions) does the same for Edge Functions.
+5. **RLS.** `app_check.verified()` reads the header from `request.headers`, which PostgREST and Storage set, and looks the token up, so a policy can require it: `using ((select app_check.verified()) and ...)`. [`requireAppCheck()`](#require-app-check-in-your-edge-functions) does the same for Edge Functions. Realtime is the exception: see [Protected surfaces](#protected-surfaces).
 
 Tokens are random strings that Postgres stores as SHA-256 hashes, not signed JWTs: revoking one is a `delete`, nothing needs pgcrypto or Vault, and a leaked row cannot be replayed.
 
@@ -89,7 +89,7 @@ create policy "orders need app check" on public.orders
   using ((select app_check.verified()) and user_id = (select auth.uid()));
 ```
 
-Wrap `verified()` in `select` so Postgres runs it once per query instead of once per row. A policy like this refuses every install of a version from before you added `SupabaseAppCheck`: read [Before enforcing](#before-enforcing) before you turn it on for real users.
+Wrap `verified()` in `select` so Postgres runs it once per query instead of once per row. A policy like this refuses every install of a version from before you added `SupabaseAppCheck`: read [Before enforcing](#before-enforcing) before you turn it on for real users. On a table you subscribe to with Realtime Postgres Changes, it also hides every insert and update from subscribers ([Protected surfaces](#protected-surfaces)).
 
 ## Google Cloud and Play Console
 
@@ -174,6 +174,8 @@ create policy "app check" on public.orders as restrictive
   using ((select app_check.verified()));
 ```
 
+A `select` policy that requires `verified()`, this one included, hides every insert and update of the table from Realtime Postgres Changes, which checks policies without request headers ([Protected surfaces](#protected-surfaces)). On a table you subscribe to, require App Check on its writes instead, with `for insert`, `for update` and `for delete` policies.
+
 `verified()` accepts any issued, unexpired token of the project, whatever its `app_id` or `platform`, debug tokens included. Revoke tokens with a delete, for example `delete from app_check.tokens where app_id = 'com.example.app';`, or `where platform = 'debug'` for the [debug provider](#debug-provider)'s. RLS refuses them at once; `requireAppCheck()` can keep accepting one for up to 60 seconds. A device keeps sending a revoked token until its next refresh, within the hour: a refusal from RLS does not tell the client to get a new one.
 
 ### Require App Check in your Edge Functions
@@ -256,7 +258,7 @@ const denied = await requireAppCheck(req, { consume: true });
 if (denied) return denied;
 ```
 
-- **Only where a write is allowed.** `consume()` deletes the token's row, so it works in functions called with POST: `rpc()` as is, and Edge Functions through `requireAppCheck(req, { consume: true })`, which calls `public.app_check_consume()` with POST. It does **not** work in an RLS policy on a `select`, or in an `rpc()` with `get: true`: PostgREST runs GET requests in read-only transactions, where `consume()` fails with `cannot execute DELETE in a read-only transaction` (25006) instead of answering.
+- **Only where a write is allowed.** `consume()` deletes the token's row, so it works in functions called with POST: `rpc()` as is, and Edge Functions through `requireAppCheck(req, { consume: true })`, which calls `public.app_check_consume()` with POST. It does **not** work in a `select` policy on the Data API, in an `rpc()` with `get: true`, or in a function declared `stable` or `immutable`: PostgREST runs GET requests, and POST calls of such functions, in read-only transactions, where `consume()` fails with `cannot execute DELETE in a read-only transaction` (25006, HTTP 405) instead of answering, and leaves the token as it is. Leave the function you call `volatile`, the default.
 - **Once.** `consume()` returns true for an unexpired limited-use token in the request's `x-app-check` header and deletes it in the same statement, so of two concurrent calls with one token only one gets true. It returns false for anything else, a normal token included, which it leaves as it is. `verified()` and the plain `requireAppCheck(req)` refuse limited-use tokens: there, one could be replayed for as long as it lives.
 - **5 minutes.** The exchange issues it after the same attestation as a normal token, with `"limitedUse": true` ([HTTP contract](#http-contract)). Each one costs an attestation and an exchange: a Play Integrity decode from your daily quota, and two requests against the [rate limit](#rate-limit-and-the-play-integrity-quota). Ask for one per sensitive call, not per request.
 - **Refusals.** `requireAppCheck(req, { consume: true })` asks Postgres every time, never its cache, and answers `401 {"error":"limited_use_token_required"}` for a missing, normal, used, expired or unknown token. The client does not resend that request: get a new limited-use token. A 503 may come after Postgres used the token up, so get a new one before you retry.
@@ -337,6 +339,43 @@ These are exchanges, not devices: a verified device exchanges about once an hour
 
 Then enforce one table or function at a time, starting with what abuse costs you most, and keep the query above open for the first days.
 
+## Protected surfaces
+
+`verified()` and `consume()` find the token in `request.headers`, which exists only where the server in front of Postgres sets it. Here is what each one does, read in the source of the versions Supabase's self-hosting setup pins (PostgREST v14.18, Storage v1.98.7, Realtime v2.177.1) and, for PostgREST and Storage, checked against those images locally. On a hosted project this is not confirmed yet ([#15](../../issues/15)).
+
+| Surface | Does `x-app-check` reach RLS? | Evidence | Workaround |
+| --- | --- | --- | --- |
+| Data API (`/rest/v1`), GET and HEAD | Yes, with header names lowercased, in a read-only transaction: `consume()` fails with 405 (25006) and leaves the token. | [PreQuery.hs][pgrst-set], [ApiRequest.hs][pgrst-lower], [Plan.hs][pgrst-tx]; local run | Use limited-use tokens with POST. |
+| Data API, POST, PATCH, PUT, DELETE and `rpc()` | Yes. Read-only for `rpc()` of a `stable` or `immutable` function, as for a GET. | [Plan.hs][pgrst-tx]; local run | |
+| GraphQL (`/graphql/v1`) | Yes: the gateway sends it to PostgREST as `POST /rpc/graphql`, a volatile function. | [Gateway route][gw-graphql], [`graphql_public.graphql`][pg-graphql] | |
+| Storage (`/storage/v1`), with the user's key: upload, download, list, move, copy, delete, creating signed URLs | Yes: Storage sets `request.headers` to all request headers, names lowercased, with `request.method` and `request.jwt.claims`. Its transactions are read-write, downloads included: locally, a `select` policy with `consume()` used a limited-use token up on a download. | [db.ts][st-db], [pg-connection.ts][st-json], [scope.ts][st-set]; local run | |
+| Storage public URLs, and downloads or uploads through a signed URL | No policy runs: Storage reads them as its superuser. A signed URL is checked when it is created, not when it is used. | [object/index.ts][st-routes] | Keep buckets private, and signed URLs short-lived. |
+| Realtime Broadcast and Presence over the websocket (`realtime.messages` policies) | Not from this package. Realtime keeps only the `x-` headers of the WebSocket upgrade request, not the connect params, read once when the socket connects; `SupabaseAppCheck` never sees the socket, and browsers cannot set WebSocket headers. | [endpoint.ex][rt-xheaders], [user_socket.ex][rt-connect], [authorization.ex][rt-set] | Leave `verified()` out of `realtime.messages` policies. Send through REST broadcast (next row), or an Edge Function with `requireAppCheck()`. |
+| Realtime REST broadcast (`/realtime/v1/api/broadcast`, Dart `httpSend()`) | Yes: all request headers. The Dart client sends it through the `httpClient` you gave `Supabase.initialize`. | [broadcast_single_controller.ex][rt-rest], [batch_broadcast.ex][rt-batch] | |
+| Realtime Postgres Changes | No: Realtime checks each change against the table's policies with only `role` and `request.jwt.claims` set, so a `select` policy that requires `verified()`, including the restrictive one in [RLS policies](#rls-policies), hides every insert and update from every subscriber (deletes are not checked). | [`realtime.apply_rls`][rt-cdc] | Require App Check on the writes of tables you subscribe to, not on their `select`. |
+| Edge Functions (`/functions/v1`) | No RLS: `requireAppCheck()` reads the header in the function. The gateway passes headers on and leaves CORS preflights to the function. | [Supabase docs][docs-fn-cors], [gateway route][gw-fn] | |
+| Auth (`/auth/v1`) | No: Auth never calls `verified()`. | | Auth's own CAPTCHA. |
+
+[pgrst-set]: https://github.com/PostgREST/postgrest/blob/v14.18/src/PostgREST/Query/PreQuery.hs#L45-L49
+[pgrst-lower]: https://github.com/PostgREST/postgrest/blob/v14.18/src/PostgREST/ApiRequest.hs#L108
+[pgrst-tx]: https://github.com/PostgREST/postgrest/blob/v14.18/src/PostgREST/Plan.hs#L203-L207
+[gw-graphql]: https://github.com/supabase/supabase/blob/9a27a1542c690287bc31d00e608e6609fc1a120a/docker/volumes/api/envoy/lds.template.yaml#L507-L521
+[pg-graphql]: https://github.com/supabase/postgres/blob/c90c1930c159f91143725b7112e85dd2bcb58920/migrations/schema-17.sql#L231-L251
+[st-db]: https://github.com/supabase/storage/blob/v1.98.7/src/http/plugins/db.ts#L65-L77
+[st-json]: https://github.com/supabase/storage/blob/v1.98.7/src/internal/database/pg-connection.ts#L670
+[st-set]: https://github.com/supabase/storage/blob/v1.98.7/src/internal/database/postgres/scope.ts#L15-L24
+[st-routes]: https://github.com/supabase/storage/blob/v1.98.7/src/http/routes/object/index.ts#L27-L55
+[rt-xheaders]: https://github.com/supabase/realtime/blob/v2.177.1/lib/realtime_web/endpoint.ex#L18
+[rt-connect]: https://github.com/supabase/realtime/blob/v2.177.1/lib/realtime_web/channels/user_socket.ex#L106-L138
+[rt-set]: https://github.com/supabase/realtime/blob/v2.177.1/lib/realtime/tenants/authorization.ex#L404-L417
+[rt-rest]: https://github.com/supabase/realtime/blob/v2.177.1/lib/realtime_web/controllers/broadcast_single_controller.ex#L147-L150
+[rt-batch]: https://github.com/supabase/realtime/blob/v2.177.1/lib/realtime/tenants/batch_broadcast.ex#L52
+[rt-cdc]: https://github.com/supabase/realtime/blob/v2.177.1/lib/realtime/tenants/repo/migrations/20261103130000_filter_on_raw_wal_values.ex#L235-L236
+[docs-fn-cors]: https://supabase.com/docs/guides/self-hosting/self-hosted-functions
+[gw-fn]: https://github.com/supabase/supabase/blob/9a27a1542c690287bc31d00e608e6609fc1a120a/docker/volumes/api/envoy/lds.template.yaml#L368-L390
+
+Realtime also caches a channel's policy result for the life of its socket or JWT, whichever ends first, so a header read at connect would outlive the token's hour anyway ([realtime_channel.ex](https://github.com/supabase/realtime/blob/v2.177.1/lib/realtime_web/channels/realtime_channel.ex#L1104)).
+
 ## Threat model
 
 **What it stops.** A script that has your anon key, and a repackaged copy of your app, but no Play Integrity verdict for your Play-signed app on a device Google trusts, and no App Attest key for your App ID on an Apple device. It gets no token, so policies that require `verified()` and functions that call `requireAppCheck()` refuse it.
@@ -350,7 +389,7 @@ Then enforce one table or function at a time, starting with what abuse costs you
 - **Anyone holding a debug token** mints tokens from any machine, and they pass every policy. See [Debug provider](#debug-provider) for keeping and revoking them.
 - **Redirects.** `dart:io` keeps `x-app-check` when it follows a redirect to another origin (it drops only `Authorization`, `Cookie` and similar headers), and it follows redirects for `GET` and `HEAD`, and a `303` for `POST`. An Edge Function called through this client that redirects to a third-party URL hands that site a token valid for up to an hour. Do not redirect off-site from functions this client calls; return the URL in the body instead.
 - **Rate limiting without `cf-connecting-ip`.** The exchange's rate limit counts per client address, taken from the `cf-connecting-ip` header. No Supabase document says that header reaches Edge Functions; without it, nothing is limited ([details](#rate-limit-and-the-play-integrity-quota)). Even with it, an attacker with many addresses can spend your Play Integrity quota.
-- **Storage and Realtime, for now.** Realtime's websocket does not carry the header. Storage requests do, but whether Storage policies can read `request.headers` the way PostgREST's can is not known yet ([#15](../../issues/15)). Until then, count on App Check for PostgREST (RLS) and for Edge Functions that call `requireAppCheck()`, and nothing else.
+- **Realtime, and links that skip policies.** This client does not send the header on Realtime's websocket, Postgres Changes never sees it, and Storage's public and signed URLs run no policy. See [Protected surfaces](#protected-surfaces).
 
 ## Comparison with Firebase App Check
 
@@ -360,7 +399,7 @@ Then enforce one table or function at a time, starting with what abuse costs you
 | Token | A JWT checked by signature; 1 hour by default, configurable from 30 minutes to 7 days | A random string checked in Postgres by its hash; 1 hour; revoked with a `delete` |
 | Limited-use tokens | Yes (replay protection, beta) | Yes: `getLimitedUseToken()`, used up by `app_check.consume()` or `requireAppCheck(req, { consume: true })`, only in calls that can write |
 | Web | reCAPTCHA Enterprise | Cloudflare Turnstile: a real browser, not the app ([Web](#web-cloudflare-turnstile)) |
-| Enforced in | A switch per Google service (Firestore, Realtime Database, Cloud Storage, Auth in preview, callable Cloud Functions and more), and the Admin SDK or a JWT library in your own backend | RLS policies (`app_check.verified()`) and `requireAppCheck()` in Edge Functions; Storage and Realtime unknown ([#15](../../issues/15)) |
+| Enforced in | A switch per Google service (Firestore, Realtime Database, Cloud Storage, Auth in preview, callable Cloud Functions and more), and the Admin SDK or a JWT library in your own backend | RLS policies (`app_check.verified()`) on the Data API, GraphQL and Storage, and `requireAppCheck()` in Edge Functions; not Realtime's websocket ([Protected surfaces](#protected-surfaces)) |
 
 ## Reference
 
@@ -442,7 +481,7 @@ An IPv6 device can use any address of its /64, so the limit counts the /64. The 
 | `app_check.tokens` | Issued tokens: the sha256 of each token, `app_id`, `platform` (`android`, `ios`, `web` or `debug`), `created_at`, `expires_at`, `limited_use`. No access for `anon`, `authenticated` or `service_role`. |
 | `app_check.issue_token(app_id, platform, ttl default '1 hour', limited_use default false)` | Stores a new token and returns it, the only time it is visible. With `limited_use`, a token only `consume()` accepts. `service_role` only, for the Edge Function. |
 | `app_check.verified()` | `stable`, returns true when the request's `x-app-check` header holds a token that was issued, has not expired and is not limited-use. `anon` and `authenticated` can call it. |
-| `app_check.consume()` | `volatile`, returns true once when the request's `x-app-check` header holds an unexpired limited-use token, and deletes it in the same statement; false otherwise, leaving a normal token as it is. Fails with 25006 in a read-only transaction (GET requests). `anon`, `authenticated` and `service_role` can call it. |
+| `app_check.consume()` | `volatile`, returns true once when the request's `x-app-check` header holds an unexpired limited-use token, and deletes it in the same statement; false otherwise, leaving a normal token as it is. Fails with 25006 in a read-only transaction (GET requests, and `stable` or `immutable` functions called with POST). `anon`, `authenticated` and `service_role` can call it. |
 | `app_check.challenges` | Single-use challenges: the sha256 of each one and `expires_at`. No access for `anon`, `authenticated` or `service_role`. |
 | `app_check.issue_challenge()` | Stores a new challenge, valid for 5 minutes, and returns it. `service_role` only. |
 | `app_check.consume_challenge(challenge)` | True the first time for an issued, unexpired challenge, false otherwise; checking and deleting is one statement, so it works once even under concurrent calls. `service_role` only. |
@@ -466,7 +505,7 @@ The Edge Function calls the `public` wrappers with its [secret key](#secrets) ov
 
 `SupabaseAppCheck.initialize(url:, publishableKey:, cloudProjectNumber:, turnstileSiteKey:, provider:, appVersion:, httpClient:)` returns the `http.Client` to pass to `Supabase.initialize`.
 
-- **Where the header goes:** only to the origin (scheme, host and port) of the `url` you pass, and, for a `<ref>.supabase.co` url, to `<ref>.storage.supabase.co`, where `StorageClientOptions(useNewHostname: true)` sends Storage requests. A third-party API called through the same client never gets the token. Realtime's websocket does not carry it ([#15](../../issues/15)).
+- **Where the header goes:** only to the origin (scheme, host and port) of the `url` you pass, and, for a `<ref>.supabase.co` url, to `<ref>.storage.supabase.co`, where `StorageClientOptions(useNewHostname: true)` sends Storage requests. A third-party API called through the same client never gets the token. Realtime's websocket does not carry it; its REST broadcast does ([Protected surfaces](#protected-surfaces)).
 - **Provider:** `PlayIntegrityProvider` on Android (it needs `cloudProjectNumber`), `AppAttestProvider` on iOS, `TurnstileProvider` on the web when `turnstileSiteKey` is given. Desktop, and the web without it, send no header. `provider:` replaces that choice.
 - **Token:** on the first request it gets a challenge from the [`app-check` Edge Function](#http-contract), attests it and exchanges the attestation for a token. The token stays in memory and is refreshed in the background 5 minutes before it expires; concurrent requests share one refresh. The lifetime is measured against the response's `Date` header, so a device clock that is off does not matter. The two exchange calls go straight to the underlying client, not through the header wrapper. The key goes in `apikey`, and in `Authorization: Bearer` only when it is a legacy JWT key, as `supabase_flutter` does for Edge Functions.
 - **Failures never block the app:** if attestation or the exchange fails, or takes longer than 15 seconds, the request goes out without the header and the backend decides. Refreshes then back off (30 seconds, doubling up to 32 minutes), so a device that cannot attest does not spend the Play Integrity quota. `401 unknown_key` deletes the App Attest key and attests a new one, once; every other failure, including `503 app_check_unavailable`, keeps the key.
