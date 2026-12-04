@@ -1,0 +1,181 @@
+// Run with tool/test_deno.sh.
+//
+// PostgREST is replaced by a fake fetch that checks the rpc request and
+// answers like public.app_check_verified() for a set of valid tokens. The cache
+// lives in the module, so every test uses its own random tokens.
+import { assert, assertEquals } from "jsr:@std/assert@1.0.19";
+import { requireAppCheck } from "./require_app_check.ts";
+
+const SUPABASE_URL = "https://project.supabase.co";
+const KEY = "sb_publishable_test";
+const T = Date.parse("2026-12-04T12:00:00Z");
+
+const newToken = () => crypto.randomUUID();
+
+function fakePostgres(
+  answer?: (token: string) => Response | Promise<Response>,
+) {
+  const valid = new Set<string>();
+  const calls: string[] = [];
+  const fetch: typeof globalThis.fetch = (input, init) => {
+    assertEquals(
+      String(input),
+      `${SUPABASE_URL}/rest/v1/rpc/app_check_verified`,
+    );
+    assertEquals(init?.method, "POST");
+    assertEquals(init?.body, "{}");
+    assert(init?.signal instanceof AbortSignal, "a timeout");
+    const headers = new Headers(init?.headers);
+    // The function's own key, never the client's.
+    assertEquals(headers.get("apikey"), KEY);
+    assertEquals(headers.get("authorization"), `Bearer ${KEY}`);
+    assertEquals(headers.get("content-type"), "application/json");
+    const token = headers.get("x-app-check")!;
+    calls.push(token);
+    return Promise.resolve(
+      answer ? answer(token) : Response.json(valid.has(token)),
+    );
+  };
+  const check = (token?: string, now = T) =>
+    requireAppCheck(
+      new Request(`${SUPABASE_URL}/functions/v1/send-email`, {
+        method: "POST",
+        headers: {
+          apikey: "client-key",
+          authorization: "Bearer client-jwt",
+          ...(token === undefined ? {} : { "x-app-check": token }),
+        },
+      }),
+      { supabaseUrl: SUPABASE_URL, apiKey: KEY, fetch, now },
+    );
+  return { valid, calls, check };
+}
+
+async function assertDenied(
+  response: Response | null,
+  status: number,
+  error: string,
+) {
+  assertEquals(response?.status, status);
+  assertEquals(await response!.json(), { error });
+}
+
+Deno.test("a valid token passes, checked by app_check_verified", async () => {
+  const db = fakePostgres();
+  const token = newToken();
+  db.valid.add(token);
+  assertEquals(await db.check(token), null);
+  assertEquals(db.calls, [token]);
+});
+
+Deno.test("a missing or empty token is 401 without asking Postgres", async () => {
+  const db = fakePostgres();
+  await assertDenied(await db.check(), 401, "app_check_required");
+  await assertDenied(await db.check(""), 401, "app_check_required");
+  assertEquals(db.calls, []);
+});
+
+Deno.test("an invalid token is 401, and not cached", async () => {
+  const db = fakePostgres();
+  const token = newToken();
+  await assertDenied(await db.check(token), 401, "app_check_required");
+  await assertDenied(await db.check(token), 401, "app_check_required");
+  assertEquals(db.calls, [token, token]);
+});
+
+Deno.test("a cached token skips the second check", async () => {
+  const db = fakePostgres();
+  const token = newToken();
+  db.valid.add(token);
+  assertEquals(await db.check(token), null);
+  assertEquals(await db.check(token, T + 1_000), null);
+  assertEquals(db.calls, [token]);
+});
+
+Deno.test("a revoked token passes for up to a minute, then is 401", async () => {
+  const db = fakePostgres();
+  const token = newToken();
+  db.valid.add(token);
+  assertEquals(await db.check(token), null);
+  db.valid.delete(token);
+  assertEquals(await db.check(token, T + 59_999), null);
+  assertEquals(db.calls, [token]);
+  await assertDenied(
+    await db.check(token, T + 60_000),
+    401,
+    "app_check_required",
+  );
+  assertEquals(db.calls, [token, token]);
+});
+
+Deno.test("an expired cache entry is checked again and cached again", async () => {
+  const db = fakePostgres();
+  const token = newToken();
+  db.valid.add(token);
+  assertEquals(await db.check(token), null);
+  assertEquals(await db.check(token, T + 60_000), null);
+  assertEquals(await db.check(token, T + 119_999), null);
+  assertEquals(db.calls, [token, token]);
+});
+
+Deno.test("the cache holds 1000 tokens and drops the oldest", async () => {
+  const db = fakePostgres();
+  const tokens = Array.from({ length: 1001 }, newToken);
+  for (const token of tokens) {
+    db.valid.add(token);
+    assertEquals(await db.check(token), null);
+  }
+  assertEquals(db.calls.length, 1001);
+  assertEquals(await db.check(tokens[1000]), null);
+  assertEquals(await db.check(tokens[1]), null);
+  assertEquals(db.calls.length, 1001, "the newest 1000 are cached");
+  assertEquals(await db.check(tokens[0]), null);
+  assertEquals(db.calls.length, 1002, "the oldest was dropped");
+});
+
+Deno.test("a failed check is 503, and not cached", async () => {
+  const token = newToken();
+  const failures: [string, () => Response | Promise<Response>][] = [
+    ["network", () => Promise.reject(new TypeError("connection refused"))],
+    [
+      "database down",
+      () => Response.json({ message: "timeout" }, { status: 503 }),
+    ],
+    [
+      "wrapper not installed",
+      () => Response.json({ code: "PGRST202" }, { status: 404 }),
+    ],
+    [
+      "bad key",
+      () => Response.json({ message: "Invalid API key" }, { status: 401 }),
+    ],
+    ["not json", () => new Response("<html>")],
+    ["null", () => Response.json(null)],
+    ["a string", () => Response.json("true")],
+  ];
+  for (const [name, fail] of failures) {
+    const db = fakePostgres(fail);
+    const response = await db.check(token);
+    assertEquals(response?.status, 503, name);
+    assertEquals(await response!.json(), { error: "app_check_unavailable" });
+    assertEquals(db.calls, [token], name);
+  }
+  const db = fakePostgres();
+  db.valid.add(token);
+  assertEquals(await db.check(token), null);
+  assertEquals(db.calls, [token], "checked again once Postgres answers");
+});
+
+Deno.test("no Supabase URL is 503 without a request", async () => {
+  let calls = 0;
+  const response = await requireAppCheck(
+    new Request(SUPABASE_URL, { headers: { "x-app-check": newToken() } }),
+    {
+      supabaseUrl: "",
+      apiKey: KEY,
+      fetch: () => Promise.resolve(Response.json(++calls > 0)),
+    },
+  );
+  await assertDenied(response, 503, "app_check_unavailable");
+  assertEquals(calls, 0);
+});
