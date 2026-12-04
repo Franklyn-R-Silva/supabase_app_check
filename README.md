@@ -178,7 +178,9 @@ await Supabase.initialize(
 );
 ```
 
-PostgREST, Storage, Functions and Auth requests then carry the `x-app-check` header. Realtime's websocket does not ([#15](../../issues/15)). The header goes only to the origin (scheme, host and port) of the `url` you pass, so a third-party API called through the same client never gets the token.
+PostgREST, Storage, Functions and Auth requests then carry the `x-app-check` header. Realtime's websocket does not ([#15](../../issues/15)). The header goes only to the origin (scheme, host and port) of the `url` you pass, and, for a `<ref>.supabase.co` url, to `<ref>.storage.supabase.co`, where `StorageClientOptions(useNewHostname: true)` sends Storage requests. A third-party API called through the same client never gets the token.
+
+> **Redirects.** `dart:io` keeps `x-app-check` when it follows a redirect to another origin (it drops only `Authorization`, `Cookie` and similar headers), and it follows redirects for `GET` and `HEAD`, and a `303` for `POST`. An Edge Function called through this client that redirects to a third-party URL hands that site a token valid for up to an hour. Do not redirect off-site from functions this client calls; return the URL in the body instead.
 
 - **Provider:** `PlayIntegrityProvider` on Android (it needs `cloudProjectNumber`), `AppAttestProvider` on iOS. Web and desktop send no header. `provider:` replaces that choice.
 - **Token:** on the first request it gets a challenge from the [`app-check` Edge Function](#exchange-edge-function), attests it and exchanges the attestation for a token. The token stays in memory and is refreshed in the background 5 minutes before it expires; concurrent requests share one refresh. The lifetime is measured against the response's `Date` header, so a device clock that is off does not matter. The two exchange calls go straight to the underlying client, not through the header wrapper. The key goes in `apikey`, and in `Authorization: Bearer` only when it is a legacy JWT key, as `supabase_flutter` does for Edge Functions.
