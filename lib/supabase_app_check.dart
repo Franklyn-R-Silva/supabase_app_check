@@ -94,12 +94,15 @@ class PlayIntegrityProvider implements AppCheckProvider {
   @override
   Future<PlayIntegrityToken> attest(Uint8List challenge) async {
     final requestHash = sha256.convert(challenge).toString();
-    await prepare();
+    final prepared = prepare();
+    await prepared;
     try {
       return await _request(requestHash);
     } on PlatformException catch (e) {
       if (e.code != _integrityTokenProviderInvalid) rethrow;
-      _prepared = null;
+      // Only the first caller to see this provider expire prepares again; the
+      // others share that prepare (Google allows 5 per minute per app instance).
+      if (identical(_prepared, prepared)) _prepared = null;
       await prepare();
       return _request(requestHash);
     }
@@ -137,7 +140,9 @@ class AppAttestProvider implements AppCheckProvider {
         return AppAttestAssertion(keyId, assertion!);
       } on PlatformException catch (e) {
         // The key is gone (app reinstalled, device restored): attest a new one.
-        if (e.code != _invalidKey) rethrow;
+        if (e.code != _invalidKey || e.details != _deviceCheckErrorDomain) {
+          rethrow;
+        }
       }
     }
     final newKeyId = (await _channel.invokeMethod<String>('generateKey'))!;
@@ -158,5 +163,7 @@ class AppAttestProvider implements AppCheckProvider {
   Future<void> deleteKey() => _channel.invokeMethod<void>('deleteKeyId');
 }
 
-// DCError.Code.invalidKey
+// DCError.Code.invalidKey. Code 3 means invalidKey only in DCErrorDomain, which
+// the plugin sends as the error details.
 const _invalidKey = '3';
+const _deviceCheckErrorDomain = 'com.apple.devicecheck.error';
