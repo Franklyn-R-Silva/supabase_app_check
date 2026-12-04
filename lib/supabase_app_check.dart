@@ -221,15 +221,17 @@ class DebugProvider implements AppCheckProvider {
   Future<DebugToken> attest(Uint8List challenge) async => DebugToken(token);
 }
 
-/// An `http.Client` that adds an App Check token to every request in the
-/// `x-app-check` header. Pass it to `Supabase.initialize(httpClient: ...)`,
-/// and only to Supabase: the token is for this project.
+/// An `http.Client` that adds an App Check token in the `x-app-check` header
+/// to every request for the Supabase project's origin (scheme, host and
+/// port of `url`) and its dedicated Storage host; requests to other hosts go
+/// out unchanged. Pass it to `Supabase.initialize(httpClient: ...)`.
 ///
 /// The token is fetched on the first request, kept in memory and refreshed
 /// five minutes before it expires. Concurrent requests share one refresh.
 /// When no token can be had (attestation or exchange failed, or took longer
 /// than 15 seconds), the request goes out without the header and the backend
-/// decides; refreshes then back off from 30 seconds up to 32 minutes.
+/// decides; refreshes then back off from 30 seconds up to 32 minutes. They
+/// also back off when the backend rejects a fresh token too.
 class SupabaseAppCheck extends http.BaseClient {
   /// Creates the client for the Supabase project at [url], with the same
   /// [publishableKey] (or legacy anon key) given to `Supabase.initialize`.
@@ -244,13 +246,22 @@ class SupabaseAppCheck extends http.BaseClient {
     int? cloudProjectNumber,
     AppCheckProvider? provider,
     http.Client? httpClient,
-  }) : _url = url,
+  }) : _url = Uri.parse(url),
        _key = publishableKey,
        _provider = provider ?? _platformProvider(cloudProjectNumber),
        _inner = httpClient ?? http.Client();
 
-  final String _url;
+  final Uri _url;
   final String _key;
+
+  // StorageClientOptions(useNewHostname: true) sends Storage requests to
+  // <ref>.storage.supabase.co (storage_client's _transformStorageUrl). Only
+  // for a <ref>.supabase.* url: a custom domain has no such host.
+  late final _storageHost =
+      RegExp(r'^[^.]+\.supabase\.(co|in|red)$').hasMatch(_url.host)
+      ? _url.host.replaceFirst('.supabase.', '.storage.supabase.')
+      : null;
+
   final AppCheckProvider? _provider;
 
   // The exchange calls use it directly: through send() they would wait for
@@ -261,6 +272,10 @@ class SupabaseAppCheck extends http.BaseClient {
   Future<String?>? _refreshing;
   DateTime? _retryAt;
   var _failures = 0;
+
+  // Fresh tokens the backend rejected in a row. Not reset by a successful
+  // exchange, or the backoff would never grow past 30 seconds.
+  var _rejections = 0;
 
   /// The current App Check token, or `null` when none could be obtained.
   ///
@@ -284,38 +299,72 @@ class SupabaseAppCheck extends http.BaseClient {
 
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) async {
-    final token = await getToken();
+    final url = request.url;
+    // A token sent to another host could be replayed against this project.
+    // shortcut: dart:io keeps x-app-check when it follows a redirect to
+    // another origin (it strips only auth and cookie headers), so a function
+    // that redirects off-site leaks a token valid for up to 1 h; revisit if a
+    // function must redirect off-site: follow redirects here, drop the header.
+    final token =
+        url.scheme == _url.scheme &&
+            (url.host == _url.host || url.host == _storageHost) &&
+            url.port == _url.port
+        ? await getToken()
+        : null;
+    final (response, rejected) = await _send(request, token);
+    if (!rejected) return response;
+    // A concurrent request may have replaced the token already.
+    if (_token?.value == token) _token = null;
+    final retryToken = await getToken();
+    if (retryToken == null) return response;
+    final (retried, rejectedAgain) = await _send(
+      _copy(request as http.Request),
+      retryToken,
+    );
+    if (!rejectedAgain) {
+      _rejections = 0;
+    } else {
+      // Exchanging again per request would drain the attestation quota.
+      _backOff(_rejections++);
+    }
+    return retried;
+  }
+
+  /// Sends [request] with [token], and whether the backend answered
+  /// `401 app_check_required` to a request that can be sent again.
+  Future<(http.StreamedResponse, bool)> _send(
+    http.BaseRequest request,
+    String? token,
+  ) async {
     if (token != null) request.headers[_header] = token;
     final response = await _inner.send(request);
     // Only a buffered body can be sent again (not uploads or streams).
     if (token == null ||
         response.statusCode != 401 ||
         request is! http.Request) {
-      return response;
+      return (response, false);
     }
     final body = await response.stream.toBytes();
-    if (_isAppCheckRequired(body)) {
-      // A concurrent request may have replaced the token already.
-      if (_token?.value == token) _token = null;
-      final retryToken = await getToken();
-      if (retryToken != null) {
-        return _inner.send(_copy(request)..headers[_header] = retryToken);
-      }
-    }
-    return http.StreamedResponse(
-      http.ByteStream.fromBytes(body),
-      response.statusCode,
-      contentLength: body.length,
-      request: response.request,
-      headers: response.headers,
-      isRedirect: response.isRedirect,
-      persistentConnection: response.persistentConnection,
-      reasonPhrase: response.reasonPhrase,
+    return (
+      http.StreamedResponse(
+        http.ByteStream.fromBytes(body),
+        response.statusCode,
+        contentLength: body.length,
+        request: response.request,
+        headers: response.headers,
+        isRedirect: response.isRedirect,
+        persistentConnection: response.persistentConnection,
+        reasonPhrase: response.reasonPhrase,
+      ),
+      _isAppCheckRequired(body),
     );
   }
 
   @override
   void close() => _inner.close();
+
+  void _backOff(int failures) =>
+      _retryAt = clock.now().add(Duration(seconds: 30 << min(failures, 6)));
 
   Future<String?> _refresh() async {
     try {
@@ -324,7 +373,7 @@ class SupabaseAppCheck extends http.BaseClient {
       return token.value;
     } catch (error) {
       // Backing off keeps a broken device from spending Play Integrity quota.
-      _retryAt = clock.now().add(Duration(seconds: 30 << min(_failures++, 6)));
+      _backOff(_failures++);
       developer.log(
         'App Check token refresh failed',
         name: 'supabase_app_check',
@@ -371,7 +420,9 @@ class SupabaseAppCheck extends http.BaseClient {
         },
       });
     } on _Rejected catch (e) {
-      if (e.error != 'unknown_key' ||
+      // A proxy's 5xx can carry any JSON: only the function's 401 counts.
+      if (e.status != 401 ||
+          e.error != 'unknown_key' ||
           keyDeleted ||
           provider is! AppAttestProvider) {
         rethrow;
