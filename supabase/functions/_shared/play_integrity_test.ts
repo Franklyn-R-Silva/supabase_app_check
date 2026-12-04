@@ -179,7 +179,7 @@ const json = (body: unknown, status = 200) =>
 
 /** A service account with a fresh key, and a fetch that plays Google. */
 async function fakeGoogle(
-  decode: () => Response,
+  decode: (init?: RequestInit) => Response | Promise<Response>,
   packageName = PACKAGE,
   decodeUrl =
     `https://playintegrity.googleapis.com/v1/${PACKAGE}:decodeIntegrityToken`,
@@ -206,6 +206,7 @@ async function fakeGoogle(
   };
   const calls = { token: 0, decode: 0 };
   const fetch: typeof globalThis.fetch = async (input, init) => {
+    assert(init?.signal, "a hung Google call must time out");
     const url = String(input);
     if (url === "https://oauth2.googleapis.com/token") {
       calls.token++;
@@ -248,7 +249,7 @@ async function fakeGoogle(
     assertEquals(JSON.parse(String(init?.body)), {
       integrity_token: "integrity-token",
     });
-    return decode();
+    return decode(init);
   };
   const run = () =>
     decodeIntegrityToken({
@@ -292,4 +293,24 @@ Deno.test("other Google failures are plain errors", async () => {
   );
   const error = await assertRejects(google.run, Error, "HTTP 429");
   assert(!(error instanceof PlayIntegrityError));
+});
+
+Deno.test("a Google call that hangs is a plain error after 5 s", async () => {
+  const timeout = AbortSignal.timeout;
+  const delays: number[] = [];
+  // Real timers, but 1 ms instead of 5 s so the test does not wait.
+  AbortSignal.timeout = (ms) => (delays.push(ms), timeout.call(AbortSignal, 1));
+  try {
+    // Never answers: only the abort settles it, as with a real fetch.
+    const google = await fakeGoogle(({ signal } = {}) =>
+      new Promise<Response>((_, reject) =>
+        signal?.addEventListener("abort", () => reject(signal.reason))
+      )
+    );
+    const error = await assertRejects(google.run, Error);
+    assert(!(error instanceof PlayIntegrityError)); // 503, not 401
+    assertEquals(delays, [5_000, 5_000]); // the OAuth token, then the decode
+  } finally {
+    AbortSignal.timeout = timeout;
+  }
 });
