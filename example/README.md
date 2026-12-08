@@ -31,4 +31,4 @@ The screen shows the note when the request carried a valid token, and "No rows" 
 - **Android:** the function accepts only builds that Google Play recognizes, so install the app from a Play Console testing track, and link the Cloud project there (Protected with Play > Play Integrity API > Link Cloud project).
 - **iOS:** `ios/Runner/Runner.entitlements` turns on App Attest in Apple's `development` environment, so set `APP_ATTEST_ENVIRONMENT=development` on the function. Set your team in Xcode; the App ID needs the App Attest capability.
 
-Emulators and simulators cannot attest; for them, use the [debug provider](../README.md#debug-provider).
+Emulators and simulators cannot attest; for them, use the [debug provider](https://github.com/Franklyn-R-Silva/supabase_app_check/blob/main/docs/recipes.md#debug-provider).

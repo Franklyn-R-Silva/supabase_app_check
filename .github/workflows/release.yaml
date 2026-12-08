@@ -1,8 +1,11 @@
 name: Release
 
 # Publishes to pub.dev when a version tag (e.g. v0.1.0) is pushed, once the
-# tag, pubspec.yaml and CHANGELOG.md agree and CI passes on the tagged commit.
-# RELEASING.md has the one-time setup and the steps.
+# tagged commit is on main, the tag, pubspec.yaml and CHANGELOG.md agree and
+# CI passes on it, then creates the GitHub Release: the version's section of
+# CHANGELOG.md plus GitHub's PR summary, grouped by label as set in
+# .github/release.yml. CONTRIBUTING.md ("For maintainers") has the one-time
+# setup and the steps.
 
 on:
   push:
@@ -22,7 +25,18 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # All branches, so origin/main is there for the next step.
+          fetch-depth: 0
           persist-credentials: false
+
+      # A tag on a branch that was never merged would publish unreviewed code,
+      # and pub.dev can't delete a version. publish and release need verify.
+      - name: Verify the tagged commit is on main
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$GITHUB_REF_NAME ($GITHUB_SHA) is not on main. Merge the release commit, then tag it on main."
+            exit 1
+          fi
 
       # The top released section is the first "## " heading other than
       # "## Unreleased": `## 0.1.0`, or `## 0.1.0 - 2026-12-04`.
@@ -79,3 +93,40 @@ jobs:
 
       - name: Publish to pub.dev
         run: flutter pub publish --force
+
+  release:
+    name: release
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # The only job that can write, and it runs no package code: it reads the
+    # changelog and creates the release.
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The same heading match as in verify: "## 0.1.0" or "## 0.1.0 - <date>".
+      - name: Extract changelog section
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v h="## $version" '
+            $0 == h || index($0, h " ") == 1 {flag=1; next}
+            /^## / {flag=0}
+            flag {print}
+          ' CHANGELOG.md > RELEASE_NOTES.md
+          echo "----- release notes -----"
+          cat RELEASE_NOTES.md
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        with:
+          name: ${{ github.ref_name }}
+          body_path: RELEASE_NOTES.md
+          generate_release_notes: true
+          draft: false
+          # 0.1.0-dev and the like: pub.dev also treats a version with a "-"
+          # as a prerelease, so the GitHub Release says the same.
+          prerelease: ${{ contains(github.ref_name, '-') }}

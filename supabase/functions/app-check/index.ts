@@ -1,5 +1,5 @@
-// supabase functions deploy app-check. Routes, secrets and the HTTP contract:
-// README, "Exchange Edge Function".
+// supabase functions deploy app-check. Deploying: README, "Exchange Edge
+// Function"; secrets and the HTTP contract: docs/reference.md.
 import { handle } from "./handler.ts";
 
 Deno.serve((req) => handle(req));

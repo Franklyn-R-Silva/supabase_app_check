@@ -2,7 +2,7 @@
 // Play Integrity token, an App Attest attestation/assertion or a Cloudflare
 // Turnstile token bound to one (or a debug token, without one) for an App Check
 // token, or a limited-use one for app_check.consume(). The HTTP contract is in
-// the README ("Exchange Edge Function"). The database is reached through the
+// docs/reference.md ("HTTP contract"). The database is reached through the
 // service_role-only public wrappers in supabase/app_check.sql, over PostgREST
 // rpc.
 import {
@@ -401,8 +401,8 @@ async function rateLimit(
 ): Promise<void> {
   // Cloudflare, in front of the Supabase platform, sets it to the address the
   // request came from, replacing what the client sent (documented for the
-  // Data API, not for Edge Functions: see the README). Not x-forwarded-for:
-  // the client's own value comes first in it.
+  // Data API, not for Edge Functions: see docs/reference.md). Not
+  // x-forwarded-for: the client's own value comes first in it.
   const ip = req.headers.get("cf-connecting-ip");
   if (!ip) {
     // Self-hosted or local: no address to trust, so no limit. Verification

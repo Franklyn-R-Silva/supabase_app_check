@@ -1,0 +1,98 @@
+<!doctype html>
+<!-- Source of screenshots/banner.png (the README header, the pub.dev screenshot and the GitHub social preview), in the style of tidy_imports. Re-render with:
+  google-chrome --headless=new --hide-scrollbars --window-size=1280,640 --force-device-scale-factor=2 --default-background-color=00000000 --virtual-time-budget=8000 --screenshot=screenshots/banner.png tool/banner.html -->
+<html>
+<head>
+<meta charset="utf-8">
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700;800&family=Inter:wght@500;600&display=block" rel="stylesheet">
+<style>
+  html, body { margin: 0; width: 1280px; height: 640px; background: transparent; overflow: hidden; }
+  .card {
+    position: absolute; inset: 6px; border-radius: 28px; overflow: hidden;
+    background:
+      radial-gradient(620px 380px at 6% 0%, rgba(167,139,250,.22), transparent 70%),
+      radial-gradient(660px 400px at 96% 100%, rgba(45,212,191,.20), transparent 70%),
+      radial-gradient(rgba(148,163,184,.10) 1.2px, transparent 1.3px) 0 0 / 22px 22px,
+      #0A0F1E;
+    box-shadow: inset 0 0 0 1px rgba(148,163,184,.16);
+  }
+  .top { position: absolute; left: 0; right: 0; top: 64px; display: flex; flex-direction: column; align-items: center; }
+  .pill {
+    font: 500 18px 'JetBrains Mono', monospace; color: #CBD5E1; padding: 9px 18px; border-radius: 999px;
+    background: rgba(15,23,42,.7); box-shadow: inset 0 0 0 1px rgba(148,163,184,.22); margin-bottom: 26px;
+  }
+  .pill b { color: #2DD4BF; font-weight: 700; }
+  .word { font: 800 62px/1 'JetBrains Mono', monospace; letter-spacing: -2.5px; color: #F8FAFC; white-space: nowrap; }
+  .word .u { color: #2DD4BF; text-shadow: 0 0 20px rgba(45,212,191,.85); }
+  .word .g { background: linear-gradient(90deg, #7DD3FC 0%, #A78BFA 55%, #F0ABFC 100%); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  .tag { margin-top: 24px; font: 500 25px 'Inter', sans-serif; color: #94A3B8; white-space: nowrap; letter-spacing: .1px; }
+  .tag em { font-style: normal; color: #E2E8F0; }
+
+  .panel {
+    position: absolute; top: 352px; width: 356px; height: 212px; border-radius: 16px; box-sizing: border-box; padding: 16px 18px;
+    background: rgba(15,23,42,.72); box-shadow: inset 0 0 0 1px rgba(148,163,184,.22);
+    font: 500 13.5px/1.75 'JetBrains Mono', monospace; color: #94A3B8; white-space: nowrap;
+  }
+  .label { font: 500 13px 'JetBrains Mono', monospace; color: #64748B; letter-spacing: .2px; margin-bottom: 10px; }
+  .row { display: flex; justify-content: space-between; align-items: center; }
+  .c { color: #F8FAFC; font-weight: 700; }
+  .f { color: #CBD5E1; }
+  .ok { color: #2DD4BF; }
+  .chip {
+    font: 700 10px/16px 'JetBrains Mono', monospace; color: #0A0F1E; border-radius: 5px; padding: 0 5px;
+    margin-left: 8px; vertical-align: 1px;
+  }
+  .teal { background: #2DD4BF; }
+  .sky { background: #38BDF8; }
+  .violet { background: #A78BFA; }
+  .pink { background: #F472B6; }
+  .grey { background: rgba(226,232,240,.55); }
+  .flow { position: absolute; inset: 0; }
+</style>
+</head>
+<body>
+<div class="card">
+  <svg class="flow" width="1268" height="628" viewBox="0 0 1268 628">
+    <defs>
+      <linearGradient id="fa" x1="0" x2="1"><stop offset="0" stop-color="#A78BFA" stop-opacity=".15"/><stop offset="1" stop-color="#A78BFA" stop-opacity=".7"/></linearGradient>
+      <linearGradient id="fb" x1="0" x2="1"><stop offset="0" stop-color="#2DD4BF" stop-opacity=".15"/><stop offset="1" stop-color="#2DD4BF" stop-opacity=".7"/></linearGradient>
+    </defs>
+    <path d="M414 458 L 454 458" stroke="url(#fa)" stroke-width="2" fill="none" stroke-dasharray="2 7" stroke-linecap="round"/>
+    <path d="M814 458 L 854 458" stroke="url(#fb)" stroke-width="2" fill="none" stroke-dasharray="2 7" stroke-linecap="round"/>
+  </svg>
+
+  <div class="top">
+    <div class="pill"><b>$</b> flutter pub add supabase_app_check</div>
+    <div class="word">supabase<span class="u">_</span><span class="g">app_check</span></div>
+    <div class="tag">Firebase App Check for <em>Supabase</em>, enforced in your <em>RLS</em> policies.</div>
+  </div>
+
+  <!-- 1. the app: each platform attests the challenge its own way -->
+  <div class="panel" style="left:56px">
+    <div class="label">// the app attests a challenge</div>
+    <div class="row"><span><span class="f">android</span>&nbsp;&nbsp;Play Integrity</span><span class="chip teal">verdict</span></div>
+    <div class="row"><span><span class="f">ios</span>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;App Attest</span><span class="chip sky">key</span></div>
+    <div class="row"><span><span class="f">web</span>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;Turnstile</span><span class="chip violet">browser</span></div>
+    <div class="row"><span><span class="f">debug</span>&nbsp;&nbsp;&nbsp;&nbsp;emulators, CI</span><span class="chip pink">secret</span></div>
+  </div>
+
+  <!-- 2. the Edge Function: a single-use challenge, then a one-hour token -->
+  <div class="panel" style="left:456px">
+    <div class="label">// app-check Edge Function</div>
+    <div><span class="c">POST</span> challenge<span class="chip grey">5 min, once</span></div>
+    <div><span class="c">POST</span> exchange<span class="chip grey">verify</span></div>
+    <div class="ok">200 {"token": "Xk9f…",</div>
+    <div class="ok">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;"expiresAt": "+1 h"}</div>
+  </div>
+
+  <!-- 3. Postgres: the token in x-app-check, checked by the policy -->
+  <div class="panel" style="left:856px">
+    <div class="label">// RLS policy</div>
+    <div class="f">using ((select</div>
+    <div class="f">&nbsp;&nbsp;app_check.<span class="c">verified</span>()))</div>
+    <div class="row"><span>x-app-check: Xk9f…</span><span class="chip teal">rows</span></div>
+    <div class="row"><span>no header</span><span class="chip violet">refused</span></div>
+  </div>
+</div>
+</body>
+</html>
