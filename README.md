@@ -102,7 +102,7 @@ await Supabase.initialize(
 );
 ```
 
-PostgREST, Storage, Functions and Auth requests to your project now carry the `x-app-check` header. It uses Play Integrity on Android, which needs `cloudProjectNumber`, App Attest on iOS, and Cloudflare Turnstile on the web when you pass `turnstileSiteKey` ([Web](https://github.com/Franklyn-R-Silva/supabase_app_check/blob/main/docs/platforms.md#web-cloudflare-turnstile)); desktop sends no header. How it gets, refreshes and retries the token: [Flutter client](https://github.com/Franklyn-R-Silva/supabase_app_check/blob/main/docs/reference.md#flutter-client).
+PostgREST, Storage and Functions requests to your project now carry the `x-app-check` header; Auth's do not, since Auth never reads it. It uses Play Integrity on Android, which needs `cloudProjectNumber`, App Attest on iOS, and Cloudflare Turnstile on the web when you pass `turnstileSiteKey` ([Web](https://github.com/Franklyn-R-Silva/supabase_app_check/blob/main/docs/platforms.md#web-cloudflare-turnstile)); desktop sends no header. How it gets, refreshes and retries the token: [Flutter client](https://github.com/Franklyn-R-Silva/supabase_app_check/blob/main/docs/reference.md#flutter-client).
 
 The package depends on `http`, not on `supabase_flutter`, so it does not pin your `supabase_flutter` version (older versions name the key `anonKey`).
 
