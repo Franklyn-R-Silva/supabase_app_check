@@ -8,7 +8,8 @@ import 'dart:js_interop_unsafe';
 const _api =
     'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
 
-// The client gives up on the exchange after 15 s; the widget goes with it.
+// For the script, then again for the widget. The client's 15 s cover the
+// whole exchange, so the widget can outlive it.
 const _timeout = Duration(seconds: 15);
 
 // The errors Cloudflare marks "Retry: No": waiting cannot help.
