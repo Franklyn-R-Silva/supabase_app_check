@@ -137,6 +137,8 @@ function backend(env = ENV, now = NOW) {
       apikey.startsWith("sb_secret_") ? null : `Bearer ${apikey}`,
     );
     assertEquals(headers.get("content-type"), "application/json");
+    // The wrappers are in public, whichever schema the Data API lists first.
+    assertEquals(headers.get("content-profile"), "public");
     assert(init?.signal, "a hung database must time out");
     const fn = url.slice(prefix.length);
     const args = JSON.parse(String(init?.body));
@@ -264,6 +266,19 @@ Deno.test("CORS: a browser gets the preflight, and every answer with Date expose
     "access-control-allow-methods": "POST",
     "access-control-expose-headers": "date",
   });
+  // A client that adds its own headers (a tracing client's sentry-trace)
+  // gets them allowed.
+  const asked = "authorization, apikey, content-type, sentry-trace, baggage";
+  const echoed = await handle(
+    new Request("http://localhost/app-check/challenge", {
+      method: "OPTIONS",
+      headers: { "access-control-request-headers": asked },
+    }),
+  );
+  assertEquals(echoed.status, 204);
+  assertEquals(echoed.headers.get("access-control-allow-headers"), asked);
+  assertEquals(echoed.headers.get("access-control-allow-origin"), "*");
+  assertEquals(echoed.headers.get("access-control-allow-credentials"), null);
   assertEquals(db.calls, []);
 
   for (

@@ -38,6 +38,8 @@ function fakePostgres(
     assertEquals(headers.get("apikey"), KEY);
     assertEquals(headers.get("authorization"), null);
     assertEquals(headers.get("content-type"), "application/json");
+    // The wrappers are in public, whichever schema the Data API lists first.
+    assertEquals(headers.get("content-profile"), "public");
     const token = headers.get(
       consume ? "x-app-check-limited-use" : "x-app-check",
     )!;
@@ -265,6 +267,41 @@ Deno.test("a legacy JWT key also goes in Authorization: Bearer", async () => {
     null,
     `Bearer ${legacy}`,
   ]);
+});
+
+Deno.test("the environment's key: the default publishable key, else SUPABASE_ANON_KEY", async () => {
+  const legacy = "legacy-anon-jwt";
+  const sent: (string | null)[] = [];
+  Deno.env.set("SUPABASE_URL", SUPABASE_URL);
+  Deno.env.set("SUPABASE_ANON_KEY", legacy);
+  try {
+    // A project with no publishable key yet has {} there.
+    for (const keys of [`{"default":"${KEY}"}`, "{}", "", undefined]) {
+      if (keys === undefined) Deno.env.delete("SUPABASE_PUBLISHABLE_KEYS");
+      else Deno.env.set("SUPABASE_PUBLISHABLE_KEYS", keys);
+      const response = await requireAppCheck(
+        new Request(`${SUPABASE_URL}/functions/v1/send-email`, {
+          headers: { "x-app-check": newToken() },
+        }),
+        {
+          fetch: (_, init) => {
+            sent.push(new Headers(init?.headers).get("apikey"));
+            return Promise.resolve(Response.json(true));
+          },
+        },
+      );
+      assertEquals(response, null, `SUPABASE_PUBLISHABLE_KEYS=${keys}`);
+    }
+  } finally {
+    for (
+      const name of [
+        "SUPABASE_URL",
+        "SUPABASE_ANON_KEY",
+        "SUPABASE_PUBLISHABLE_KEYS",
+      ]
+    ) Deno.env.delete(name);
+  }
+  assertEquals(sent, [KEY, legacy, legacy, legacy]);
 });
 
 Deno.test("headers, such as the function's CORS headers, go on every refusal", async () => {

@@ -63,7 +63,7 @@ The SQL file and the Edge Function below ship inside the package. Copy them from
 
 ### Database
 
-Enable the pg_cron extension first: the script schedules its hourly cleanup job only where pg_cron is installed. In a migration, put `create extension if not exists pg_cron;` before it. Then run [`supabase/app_check.sql`](supabase/app_check.sql) in the SQL editor or as a migration. It is re-runnable. It creates the `app_check` schema, which stays out of the Data API: the Edge Function reaches it through `service_role`-only wrappers in `public`, so there is nothing to expose. Everything it adds is listed in [SQL objects](https://github.com/Franklyn-R-Silva/supabase_app_check/blob/main/docs/reference.md#sql-objects).
+Enable the pg_cron extension first: the script schedules its hourly cleanup job only where pg_cron is installed. In a migration, put `create extension if not exists pg_cron;` before it. Then run [`supabase/app_check.sql`](supabase/app_check.sql) in the SQL editor or as a migration. It is re-runnable. It creates the `app_check` schema, which stays out of the Data API: the Edge Function reaches it through `service_role`-only wrappers in `public`, so there is nothing to expose. Keep `public` itself among the Data API's exposed schemas, as it is by default; it need not come first. Everything it adds is listed in [SQL objects](https://github.com/Franklyn-R-Silva/supabase_app_check/blob/main/docs/reference.md#sql-objects).
 
 ### Exchange Edge Function
 
