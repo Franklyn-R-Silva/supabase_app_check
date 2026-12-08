@@ -126,7 +126,15 @@ export async function handle(
     return json(404, { error: "not_found" });
   }
   if (req.method === "OPTIONS") {
-    return new Response(null, { status: 204, headers: CORS });
+    // Echoed: a client that adds its own (a tracing client's sentry-trace)
+    // would fail a fixed list, and treat it as being offline.
+    const asked = req.headers.get("access-control-request-headers");
+    return new Response(null, {
+      status: 204,
+      headers: asked
+        ? { ...CORS, "access-control-allow-headers": asked }
+        : CORS,
+    });
   }
   if (req.method !== "POST") return json(405, { error: "method_not_allowed" });
 
@@ -575,6 +583,8 @@ async function rpc(
         ? {}
         : { authorization: `Bearer ${key}` }),
       "content-type": "application/json",
+      // The wrappers are in public, whichever schema the Data API lists first.
+      "content-profile": "public",
     },
     body: JSON.stringify(args),
     signal: AbortSignal.timeout(RPC_TIMEOUT_MS),

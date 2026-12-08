@@ -90,9 +90,10 @@ export async function requireAppCheck(
   let valid: unknown;
   try {
     supabaseUrl ??= Deno.env.get("SUPABASE_URL");
-    apiKey ??= Deno.env.has("SUPABASE_PUBLISHABLE_KEYS")
-      ? JSON.parse(Deno.env.get("SUPABASE_PUBLISHABLE_KEYS")!).default
-      : Deno.env.get("SUPABASE_ANON_KEY");
+    const keys = Deno.env.get("SUPABASE_PUBLISHABLE_KEYS");
+    // A project with no publishable key yet has {} there.
+    apiKey ??= (keys ? JSON.parse(keys).default : undefined) ||
+      Deno.env.get("SUPABASE_ANON_KEY");
     if (!supabaseUrl || !apiKey) {
       throw new Error("SUPABASE_URL or the publishable key is not set");
     }
@@ -114,6 +115,9 @@ export async function requireAppCheck(
             ? {}
             : { authorization: `Bearer ${apiKey}` }),
           "content-type": "application/json",
+          // The wrapper is in public, whichever schema the Data API lists
+          // first.
+          "content-profile": "public",
           [header]: token,
         },
         body: "{}",
