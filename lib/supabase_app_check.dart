@@ -92,15 +92,19 @@ class PlayIntegrityProvider implements AppCheckProvider {
 
   Future<void>? _prepared;
 
-  /// Warms up the token provider. Call it at app start; [attest] calls it if
-  /// it has not run yet, and again when Google reports the provider expired.
+  /// Warms up the token provider. [SupabaseAppCheck] calls it when it creates
+  /// the provider itself; call it at app start for one you pass as its
+  /// `provider`. [attest] calls it if it has not run yet, and again when
+  /// Google reports the provider expired. Gives up after 15 seconds.
   Future<void> prepare() => _prepared ??= _prepare();
 
   Future<void> _prepare() async {
     try {
-      await _channel.invokeMethod<void>('prepareIntegrityToken', {
-        'cloudProjectNumber': cloudProjectNumber,
-      });
+      await _channel
+          .invokeMethod<void>('prepareIntegrityToken', {
+            'cloudProjectNumber': cloudProjectNumber,
+          })
+          .timeout(_timeout);
     } catch (_) {
       _prepared = null; // let the next call try again
       rethrow;
@@ -156,8 +160,10 @@ class AppAttestProvider implements AppCheckProvider {
         );
         return AppAttestAssertion(keyId, assertion!);
       } on PlatformException catch (e) {
-        // The key is gone (app reinstalled, device restored): attest a new one.
-        if (e.code != _invalidKey || e.details != _deviceCheckErrorDomain) {
+        // The key is gone or unusable (app reinstalled, device restored, build
+        // from another environment): attest a new one.
+        if (!_deadKey.contains(e.code) ||
+            e.details != _deviceCheckErrorDomain) {
           rethrow;
         }
       }
@@ -180,9 +186,10 @@ class AppAttestProvider implements AppCheckProvider {
   Future<void> deleteKey() => _channel.invokeMethod<void>('deleteKeyId');
 }
 
-// DCError.Code.invalidKey. Code 3 means invalidKey only in DCErrorDomain, which
-// the plugin sends as the error details.
-const _invalidKey = '3';
+// DCError.Code invalidInput (2) and invalidKey (3), only in DCErrorDomain, which
+// the plugin sends as the error details. clientDataHash is always 32 bytes, so
+// invalidInput on a stored key can only mean the key.
+const _deadKey = {'2', '3'};
 const _deviceCheckErrorDomain = 'com.apple.devicecheck.error';
 
 /// What [DebugProvider] returns: its debug token, bound to no challenge.
@@ -260,8 +267,9 @@ class TurnstileProvider implements AppCheckProvider {
 
 /// An `http.Client` that adds an App Check token in the `x-app-check` header
 /// to every request for the Supabase project's origin (scheme, host and
-/// port of `url`) and its dedicated Storage host; requests to other hosts go
-/// out unchanged. Pass it to `Supabase.initialize(httpClient: ...)`.
+/// port of `url`) and its dedicated Storage host; requests to other hosts, and
+/// Auth's (`/auth/v1/`), which never reads it, go out unchanged and without
+/// waiting for a token. Pass it to `Supabase.initialize(httpClient: ...)`.
 ///
 /// The token is fetched on the first request, kept in memory and refreshed
 /// five minutes before it expires. Concurrent requests share one refresh.
@@ -392,9 +400,11 @@ class SupabaseAppCheck extends http.BaseClient {
     // so a function that redirects off-site leaks a token valid for up to 1 h;
     // revisit if a function must redirect off-site: follow redirects here (on
     // the web, with redirect: manual), drop the header.
+    // Auth never reads the token: sign-in must not wait for an attestation.
     final token =
         url.scheme == _url.scheme &&
-            (url.host == _url.host || url.host == _storageHost) &&
+            (url.host == _url.host && !url.path.startsWith('/auth/v1/') ||
+                url.host == _storageHost) &&
             url.port == _url.port
         ? await getToken()
         : null;
@@ -566,7 +576,11 @@ class SupabaseAppCheck extends http.BaseClient {
       response.json['expiresAt'] as String,
     ).difference(serverNow);
     if (lifetime <= Duration.zero) {
-      throw FormatException('expiresAt is in the past', response.json);
+      // Not the whole response: it holds the token, and the error is logged.
+      throw FormatException(
+        'expiresAt is in the past',
+        response.json['expiresAt'],
+      );
     }
     final early = lifetime < _refreshEarly * 2 ? lifetime ~/ 2 : _refreshEarly;
     return (
@@ -643,11 +657,13 @@ AppCheckProvider? _platformProvider(
         : TurnstileProvider(siteKey: turnstileSiteKey);
   }
   return switch (defaultTargetPlatform) {
+    // Warmed up now, so the first request does not pay for it; attest()
+    // prepares again if this fails.
     TargetPlatform.android => PlayIntegrityProvider(
       cloudProjectNumber:
           cloudProjectNumber ??
           (throw ArgumentError.notNull('cloudProjectNumber')),
-    ),
+    )..prepare().ignore(),
     TargetPlatform.iOS => const AppAttestProvider(),
     _ => null,
   };
