@@ -84,6 +84,17 @@ Deno.test("a valid token passes, checked by app_check_verified", async () => {
   assertEquals(db.calls, [token]);
 });
 
+Deno.test({
+  name: "explicit options need no access to the environment",
+  permissions: { env: false },
+  async fn() {
+    const db = fakePostgres();
+    const token = newToken();
+    db.valid.add(token);
+    assertEquals(await db.check(token), null);
+  },
+});
+
 Deno.test("a missing or empty token is 401 without asking Postgres", async () => {
   const db = fakePostgres();
   await assertDenied(await db.check(), 401, "app_check_required");
