@@ -1,0 +1,18 @@
+{
+  "$schema": "https://context7.com/schema/context7.json",
+  "projectTitle": "supabase_app_check",
+  "description": "Firebase App Check for Flutter apps on Supabase: the app attests with Play Integrity on Android, App Attest on iOS or Cloudflare Turnstile on the web, the app-check Edge Function trades the attestation for a one-hour token, and the client sends it in the x-app-check header, which app_check.verified() checks in RLS policies and requireAppCheck() in Edge Functions.",
+  "folders": ["docs", "example", "lib", "supabase"],
+  "excludeFolders": ["supabase/test"],
+  "excludeFiles": ["CHANGELOG.md"],
+  "rules": [
+    "Enable pg_cron, then run supabase/app_check.sql once, in the SQL editor or as a migration; it is re-runnable. Copy it, supabase/functions/app-check and supabase/functions/_shared from the vX.Y.Z tag of the package version the app depends on, not from main.",
+    "Deploy the app-check Edge Function with the secrets of the platforms the app ships: PLAY_INTEGRITY_PACKAGE_NAME, PLAY_INTEGRITY_CERTIFICATE_DIGEST and PLAY_INTEGRITY_SERVICE_ACCOUNT for Android, APP_ATTEST_APP_ID for iOS, TURNSTILE_SECRET_KEY for the web. With the new publishable keys, deploy it with --no-verify-jwt.",
+    "Pass SupabaseAppCheck.initialize(url:, publishableKey:, cloudProjectNumber:, turnstileSiteKey:) as the httpClient of Supabase.initialize, with the same URL and key. It sends x-app-check only to that project's origin and its Storage host, and a failed attestation never blocks a request.",
+    "Require App Check in RLS with (select app_check.verified()), wrapped in select so it runs once per query. A select policy that requires it hides inserts and updates from Realtime Postgres Changes, and Realtime's websocket never carries the header: see docs/security.md.",
+    "In an Edge Function, put supabase/functions/_shared/require_app_check.ts in the project and return requireAppCheck(req)'s response when it is not null.",
+    "For a sensitive call, send getLimitedUseToken() in the x-app-check-limited-use header and use it up with app_check.consume() in a volatile function called with POST, or requireAppCheck(req, { consume: true }). After consume() returns true, report failure as one scalar return value, never as an error, which would roll the delete back.",
+    "Emulators, simulators and CI use DebugProvider(token) with a token of 32 characters or more listed in the APP_CHECK_DEBUG_TOKENS secret. DebugProvider throws in release builds.",
+    "On the web, a token proves a real browser that passed Cloudflare Turnstile, not your app."
+  ]
+}

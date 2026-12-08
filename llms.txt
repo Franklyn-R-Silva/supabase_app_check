@@ -1,0 +1,34 @@
+# supabase_app_check
+
+> Firebase App Check for Flutter apps on Supabase, without Firebase. The app proves it is your build on a genuine device (Play Integrity on Android, App Attest on iOS) or, on the web, that it runs in a real browser (Cloudflare Turnstile); the `app-check` Edge Function trades that proof for a one-hour App Check token; the client sends the token in the `x-app-check` header on every Supabase request, and RLS policies and Edge Functions refuse requests without one. One SQL file, one Edge Function and one Flutter package, all in your own Supabase project. Depends on `http`, not on `supabase_flutter`. Flutter 3.44 or later, Android 7.0 (API 24), iOS 15.
+
+Install with `flutter pub add supabase_app_check` and import `package:supabase_app_check/supabase_app_check.dart`. Key facts:
+
+- The database side is one re-runnable SQL file, `supabase/app_check.sql`, run in the SQL editor or as a migration, after enabling pg_cron for its hourly cleanup. It creates the `app_check` schema, which stays out of the Data API: hashed tokens, single-use challenges, App Attest keys, `app_check.verified()`, `app_check.consume()`, and `service_role`-only wrappers in `public` for the Edge Function. Copy the SQL file and the functions from the `vX.Y.Z` tag of the version the app depends on, not from `main`.
+- The Edge Function is `supabase/functions/app-check` plus `supabase/functions/_shared`. Its routes are `POST /functions/v1/app-check/challenge` (a 43-character challenge, 5 minutes, single use) and `POST /functions/v1/app-check/exchange` (the attestation for `{"token", "expiresAt"}`, or `{"error": "<reason>"}` with 400, 401, 413, 429 or 503). Secrets: `PLAY_INTEGRITY_PACKAGE_NAME`, `PLAY_INTEGRITY_CERTIFICATE_DIGEST`, `PLAY_INTEGRITY_SERVICE_ACCOUNT` (Android), `APP_ATTEST_APP_ID`, `APP_ATTEST_ENVIRONMENT` (iOS), `TURNSTILE_SECRET_KEY` (web), `APP_CHECK_DEBUG_TOKENS`, `APP_CHECK_RATE_LIMIT`. With the new publishable keys, deploy it with `--no-verify-jwt`.
+- In the app: `SupabaseAppCheck.initialize(url:, publishableKey:, cloudProjectNumber:, turnstileSiteKey:, provider:, appVersion:, httpClient:)` returns the `http.Client` to pass as `httpClient` to `Supabase.initialize`, with the same URL and key. It sends `x-app-check` only to the project's origin and its Storage host, refreshes the token 5 minutes before it expires, sends a request without the header when attestation fails or takes over 15 seconds (refreshes then back off from 30 seconds to 32 minutes), and on a `401 app_check_required` gets a new token and resends the request once.
+- Providers: `PlayIntegrityProvider` (Android, needs `cloudProjectNumber`), `AppAttestProvider` (iOS 15+), `TurnstileProvider` (web, when `turnstileSiteKey` is given) and `DebugProvider(token)` for emulators, simulators and CI, which throws in release builds. Desktop, and the web without a site key, send no header.
+- RLS: `using ((select app_check.verified()) and ...)`. `verified()` accepts any issued, unexpired, non-limited-use token of the project; revoke tokens with `delete from app_check.tokens where ...`. A `select` policy that requires it hides inserts and updates from Realtime Postgres Changes, and Realtime's websocket never carries the header; the Data API, GraphQL, Storage and Realtime's REST broadcast do.
+- Edge Functions: `requireAppCheck(req)` from `supabase/functions/_shared/require_app_check.ts` returns `null` for a valid token, else a 401 or 503 response to send. Valid tokens are cached per instance for 60 seconds.
+- Limited-use tokens: `getLimitedUseToken()` gets a new 5-minute token for one call; send it in `x-app-check-limited-use`. `app_check.consume()` (in a `volatile` function called with POST) or `requireAppCheck(req, { consume: true })` uses it up. After `consume()` returns true, report failure as one scalar return value, never as an error, which would roll the delete back.
+- On the web, a token proves a real browser that passed Cloudflare Turnstile, not your app.
+- Before enforcing, read `app_check.exchange_metrics` (exchanges per hour, platform, app version and verdict) in Studio: a policy that requires `verified()` refuses every install of a version without `SupabaseAppCheck`.
+
+## Docs
+
+- [README](https://raw.githubusercontent.com/Franklyn-R-Silva/supabase_app_check/main/README.md): The tour: how it works, the setup in ten minutes, the comparison with Firebase App Check
+- [Platform setup](https://raw.githubusercontent.com/Franklyn-R-Silva/supabase_app_check/main/docs/platforms.md): Google Cloud and Play Console for Android, Apple for iOS, Cloudflare Turnstile for the web
+- [Recipes](https://raw.githubusercontent.com/Franklyn-R-Silva/supabase_app_check/main/docs/recipes.md): RLS policies, requireAppCheck() in Edge Functions, limited-use tokens, the debug provider, the metrics to read before enforcing
+- [Security model](https://raw.githubusercontent.com/Franklyn-R-Silva/supabase_app_check/main/docs/security.md): Where x-app-check reaches RLS, surface by surface, and the threat model
+- [Reference](https://raw.githubusercontent.com/Franklyn-R-Silva/supabase_app_check/main/docs/reference.md): The HTTP contract, secrets, the rate limit and the Play Integrity quota, every SQL object, the Flutter client and providers, the verifiers
+- [SQL setup](https://raw.githubusercontent.com/Franklyn-R-Silva/supabase_app_check/main/supabase/app_check.sql): The app_check schema, verified(), consume() and the Edge Function's wrappers
+- [Example](https://raw.githubusercontent.com/Franklyn-R-Silva/supabase_app_check/main/example/lib/main.dart): One PostgREST query on a table whose RLS policy requires App Check
+
+## Package
+
+- [pub.dev](https://pub.dev/packages/supabase_app_check): Versions, install instructions, score
+- [API reference](https://pub.dev/documentation/supabase_app_check/latest/): Generated dartdoc for every public class and method
+
+## Optional
+
+- [Changelog](https://raw.githubusercontent.com/Franklyn-R-Silva/supabase_app_check/main/CHANGELOG.md): Every release

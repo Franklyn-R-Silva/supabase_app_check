@@ -538,7 +538,7 @@ create policy "anyone" on public.coupons to anon using (true);
 create policy "app check" on public.coupons as restrictive to anon using ((select app_check.verified()));
 insert into public.coupons values ('RIGHT');
 
--- The README's recipe, without auth.uid(): after consume(), failure is a
+-- The recipe in docs/recipes.md, without auth.uid(): after consume(), failure is a
 -- return value.
 create function public.redeem_coupon(p_code text) returns boolean language plpgsql as $$
 begin
@@ -550,7 +550,7 @@ begin
 end
 $$;
 
--- What the README warns against: an error after consume().
+-- What docs/recipes.md warns against: an error after consume().
 create function public.redeem_coupon_raising(p_code text) returns void language plpgsql as $$
 begin
   if not public.redeem_coupon(p_code) then
@@ -559,7 +559,7 @@ begin
 end
 $$;
 
--- The README's way out of an error the body cannot avoid: catch it.
+-- docs/recipes.md's way out of an error the body cannot avoid: catch it.
 create function public.add_coupon(p_code text) returns boolean language plpgsql as $$
 begin
   if not app_check.consume() then

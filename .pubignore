@@ -1,0 +1,67 @@
+# NOTE: when a .pubignore exists it REPLACES .gitignore for publishing, so this
+# file must list everything that should be kept out of the published archive.
+
+# Dart / Flutter build & tooling
+.dart_tool/
+.pub-cache/
+.pub/
+.flutter-plugins-dependencies
+build/
+coverage/
+doc/api/
+pubspec.lock
+migrate_working_dir/
+
+# Native build & tooling
+*.class
+*.pyc
+.build/
+.buildlog/
+.swiftpm/
+
+# IDE
+.idea/
+.vscode/
+.atom/
+*.iml
+*.ipr
+*.iws
+*.log
+*.swp
+.history
+
+# OS / VCS
+.DS_Store
+.svn/
+
+# The reference lives on GitHub, where the README links to it.
+docs/
+
+# An index of the GitHub docs for AI assistants; the package already ships the
+# README it points to.
+llms.txt
+
+# Context7's indexing config for this repo.
+context7.json
+
+# pub.dev reads the images listed under `screenshots:` in pubspec.yaml from
+# the package; the README banner loads from GitHub.
+screenshots/*
+!screenshots/banner.png
+
+# Tooling and tests for working on this repo. supabase/app_check.sql and the
+# Edge Function code are NOT listed: apps copy them into their own project.
+/tool/
+/supabase/test/
+/supabase/functions/**/*_test.ts
+/supabase/functions/_shared/app_attest_fixtures.ts
+
+# Example: keep only the source (lib/, pubspec, README); drop generated
+# platform runners.
+example/.metadata
+example/android/
+example/ios/
+example/linux/
+example/macos/
+example/windows/
+example/web/
