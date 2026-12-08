@@ -17,7 +17,7 @@ Where the `x-app-check` header reaches RLS, and what App Check does and does not
 | Realtime REST broadcast (`/realtime/v1/api/broadcast`, Dart `httpSend()`) | Yes: all request headers. The Dart client sends it through the `httpClient` you gave `Supabase.initialize`. | [broadcast_single_controller.ex][rt-rest], [batch_broadcast.ex][rt-batch] | |
 | Realtime Postgres Changes | No: Realtime checks each change against the table's policies with only `role` and `request.jwt.claims` set, so a `select` policy that requires `verified()`, including the restrictive one in [RLS policies](recipes.md#rls-policies), hides every insert and update from every subscriber (deletes are not checked). | [`realtime.apply_rls`][rt-cdc] | Require App Check on the writes of tables you subscribe to, not on their `select`. |
 | Edge Functions (`/functions/v1`) | No RLS: `requireAppCheck()` reads the header in the function (`x-app-check-limited-use` with `consume: true`). The gateway passes headers on and leaves CORS preflights to the function. | [Supabase docs][docs-fn-cors], [gateway route][gw-fn] | |
-| Auth (`/auth/v1`) | No: Auth never calls `verified()`. | | Auth's own CAPTCHA. |
+| Auth (`/auth/v1`) | No: Auth never calls `verified()`, and the client does not send the header there. | | Auth's own CAPTCHA. |
 
 [pgrst-set]: https://github.com/PostgREST/postgrest/blob/v14.18/src/PostgREST/Query/PreQuery.hs#L45-L49
 [pgrst-lower]: https://github.com/PostgREST/postgrest/blob/v14.18/src/PostgREST/ApiRequest.hs#L108

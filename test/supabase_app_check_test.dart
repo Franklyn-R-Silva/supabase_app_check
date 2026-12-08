@@ -154,6 +154,33 @@ void main() {
         'requestIntegrityToken',
       ]);
     });
+
+    test('a warm-up that never completes gives up after 15 s', () {
+      fakeAsync((async) {
+        var prepares = 0;
+        mockPlatform((call) {
+          if (call.method == 'requestIntegrityToken') return 'token';
+          if (prepares++ == 0) return Completer<Object?>().future;
+          return null;
+        });
+        final provider = PlayIntegrityProvider(cloudProjectNumber: 1);
+        Object? error;
+        provider.prepare().catchError((Object e) => error = e);
+
+        async.elapse(const Duration(seconds: 15));
+        expect(error, isA<TimeoutException>());
+        PlayIntegrityToken? token;
+        provider.attest(challenge).then((t) => token = t);
+        async.flushMicrotasks();
+
+        expect(token?.token, 'token');
+        expect(methods, [
+          'prepareIntegrityToken',
+          'prepareIntegrityToken',
+          'requestIntegrityToken',
+        ]);
+      });
+    });
   });
 
   group('AppAttestProvider', () {
@@ -209,13 +236,12 @@ void main() {
       },
     );
 
-    test(
-      'a key the device lost (invalidKey) is replaced by a new one',
-      () async {
+    for (final (code, name) in [('2', 'invalidInput'), ('3', 'invalidKey')]) {
+      test('a dead key ($name) is replaced by a new one', () async {
         mockPlatform(
           (call) => switch (call.method) {
             'readKeyId' => 'old-key',
-            'generateAssertion' => throw platformError('3', deviceCheckDomain),
+            'generateAssertion' => throw platformError(code, deviceCheckDomain),
             'generateKey' => 'key-2',
             'attestKey' => bytes,
             _ => null,
@@ -234,8 +260,24 @@ void main() {
           'writeKeyId',
         ]);
         expect(calls.last.arguments, {'keyId': 'key-2'});
-      },
-    );
+      });
+    }
+
+    test('serverUnavailable keeps the key and reaches the caller', () async {
+      mockPlatform(
+        (call) => switch (call.method) {
+          'readKeyId' => 'key-1',
+          'generateAssertion' => throw platformError('4', deviceCheckDomain),
+          _ => null,
+        },
+      );
+
+      await expectLater(
+        const AppAttestProvider().attest(challenge),
+        throwsA(isA<PlatformException>().having((e) => e.code, 'code', '4')),
+      );
+      expect(methods, ['readKeyId', 'generateAssertion']);
+    });
 
     test('other assertion errors keep the key and reach the caller', () async {
       mockPlatform(
@@ -415,6 +457,21 @@ void main() {
       await client.get(Uri.parse('https://REF.supabase.co:443/rest/v1/todos'));
 
       expect(headers(backend.appRequests), [null, null, null, null, 'token-1']);
+    });
+
+    clockTest('Auth requests neither wait for nor carry the token', () async {
+      final backend = FakeBackend();
+      final client = appCheck(backend, FakeProvider());
+
+      await client.post(
+        Uri.parse('$projectUrl/auth/v1/token?grant_type=password'),
+        body: '{}',
+      );
+      await client.get(Uri.parse('$projectUrl/auth/v1/user'));
+      expect(backend.exchanges, isEmpty);
+      await client.get(todos);
+
+      expect(headers(backend.appRequests), [null, null, 'token-1']);
     });
 
     clockTest(
@@ -1048,6 +1105,24 @@ void main() {
         expect(methods, ['prepareIntegrityToken', 'requestIntegrityToken']);
         expect(headers(backend.appRequests), ['token-1']);
       });
+
+      test(
+        'Android: warms Play Integrity up at once, errors ignored',
+        () async {
+          debugDefaultTargetPlatformOverride = TargetPlatform.android;
+          mockPlatform((call) => throw platformError('-2'));
+
+          SupabaseAppCheck.initialize(
+            url: projectUrl,
+            publishableKey: anonKey,
+            cloudProjectNumber: 1,
+            httpClient: FakeBackend().client,
+          );
+          await pumpEventQueue();
+
+          expect(methods, ['prepareIntegrityToken']);
+        },
+      );
 
       clockTest('iOS: App Attest', () async {
         debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
