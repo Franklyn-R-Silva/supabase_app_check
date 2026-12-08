@@ -90,10 +90,13 @@ export async function requireAppCheck(
   let valid: unknown;
   try {
     supabaseUrl ??= Deno.env.get("SUPABASE_URL");
-    const keys = Deno.env.get("SUPABASE_PUBLISHABLE_KEYS");
-    // A project with no publishable key yet has {} there.
-    apiKey ??= (keys ? JSON.parse(keys).default : undefined) ||
-      Deno.env.get("SUPABASE_ANON_KEY");
+    // Read only when not passed: a caller with explicit options may run
+    // without env access. A project with no publishable key yet has {} there.
+    if (apiKey == null) {
+      const keys = Deno.env.get("SUPABASE_PUBLISHABLE_KEYS");
+      apiKey = (keys ? JSON.parse(keys).default : undefined) ||
+        Deno.env.get("SUPABASE_ANON_KEY");
+    }
     if (!supabaseUrl || !apiKey) {
       throw new Error("SUPABASE_URL or the publishable key is not set");
     }
