@@ -474,6 +474,24 @@ void main() {
       expect(headers(backend.appRequests), [null, null, 'token-1']);
     });
 
+    clockTest('Auth under a url with a path does not wait either', () async {
+      final backend = FakeBackend();
+      final client = SupabaseAppCheck.initialize(
+        url: 'https://example.com/supabase',
+        publishableKey: anonKey,
+        provider: FakeProvider(),
+        httpClient: backend.client,
+      );
+
+      await client.get(Uri.parse('https://example.com/supabase/auth/v1/user'));
+
+      // No challenge or exchange call before it.
+      expect(backend.requests.map((r) => r.url.path), [
+        '/supabase/auth/v1/user',
+      ]);
+      expect(headers(backend.requests), [null]);
+    });
+
     clockTest(
       'sends the token to the project dedicated storage host',
       () async {

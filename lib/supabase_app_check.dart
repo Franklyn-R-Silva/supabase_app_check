@@ -401,9 +401,11 @@ class SupabaseAppCheck extends http.BaseClient {
     // revisit if a function must redirect off-site: follow redirects here (on
     // the web, with redirect: manual), drop the header.
     // Auth never reads the token: sign-in must not wait for an attestation.
+    // Under url's path, as supabase-dart builds '$url/auth/v1'.
     final token =
         url.scheme == _url.scheme &&
-            (url.host == _url.host && !url.path.startsWith('/auth/v1/') ||
+            (url.host == _url.host &&
+                    !url.path.startsWith('${_url.path}/auth/v1/') ||
                 url.host == _storageHost) &&
             url.port == _url.port
         ? await getToken()
