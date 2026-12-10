@@ -52,6 +52,7 @@ Deno.serve(async (req) => {
 | 401 | `{"error":"app_check_required"}` | No token, or one that was never issued, has expired or was revoked. | Get a new token. |
 | 401 | `{"error":"limited_use_token_required"}` | With `{ consume: true }`: no `x-app-check-limited-use` header, or not an unused, unexpired [limited-use token](#limited-use-tokens-for-sensitive-calls) in it. | Get a new limited-use token. |
 | 503 | `{"error":"app_check_unavailable"}` | The token could not be checked: database or network down, `app_check.sql` not installed. | Keep the token and retry later. |
+| 204 | None | A browser's CORS preflight (`OPTIONS`), which never carries the token. | Nothing: the browser then sends the call. |
 
 `{ headers }` adds headers to each of these responses, such as your function's CORS headers for [Flutter web](platforms.md#web-cloudflare-turnstile).
 

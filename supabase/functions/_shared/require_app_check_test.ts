@@ -315,6 +315,40 @@ Deno.test("the environment's key: the default publishable key, else SUPABASE_ANO
   assertEquals(sent, [KEY, legacy, legacy, legacy]);
 });
 
+Deno.test("a browser's preflight gets 204 with the headers, never null, without asking Postgres", async () => {
+  const cors = {
+    "access-control-allow-origin": "*",
+    "access-control-allow-headers": "authorization, apikey, x-app-check",
+  };
+  const db = fakePostgres();
+  for (const consume of [false, true]) {
+    const response = await requireAppCheck(
+      // A preflight never carries x-app-check: the browser asks first.
+      new Request(`${SUPABASE_URL}/functions/v1/send-email`, {
+        method: "OPTIONS",
+        headers: {
+          "access-control-request-method": "POST",
+          "access-control-request-headers": "x-app-check",
+        },
+      }),
+      {
+        supabaseUrl: SUPABASE_URL,
+        apiKey: KEY,
+        fetch: db.fetch,
+        consume,
+        headers: cors,
+      },
+    );
+    assertEquals(response?.status, 204);
+    assertEquals(response?.headers.get("access-control-allow-origin"), "*");
+    assertEquals(
+      response?.headers.get("access-control-allow-headers"),
+      cors["access-control-allow-headers"],
+    );
+  }
+  assertEquals(db.calls, []);
+});
+
 Deno.test("headers, such as the function's CORS headers, go on every refusal", async () => {
   const cors = { "access-control-allow-origin": "*" };
   const answers = [Response.json(false), new Response("down", { status: 500 })];
