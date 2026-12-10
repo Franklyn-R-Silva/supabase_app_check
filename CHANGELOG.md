@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **`requireAppCheck()` answers a browser's CORS preflight** with 204 and your `headers`, instead of 401. A preflight never carries `x-app-check`, so on Flutter web a function that called `requireAppCheck()` before answering `OPTIONS` itself failed every call. Copy the new `supabase/functions/_shared/require_app_check.ts` and redeploy the functions that use it. (#62)
+- **Auth never waits for a token under a `url` with a path**, such as a self-hosted project at `https://example.com/supabase`: the client now skips `<url>/auth/v1/`, where supabase-dart sends Auth's requests, not only `/auth/v1/`. (#63)
+
 ## 0.1.0
 
 First release: App Check for Supabase, without Firebase. One Flutter package, one Edge Function and one SQL file, all in your own Supabase project.
