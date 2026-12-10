@@ -54,7 +54,7 @@ export interface RequireAppCheckOptions {
  * Otherwise returns the response to send: 401 when the token is missing or
  * invalid (`app_check_required`, or `limited_use_token_required` with
  * `consume`), 503 when it cannot be checked (the client should keep its
- * token and retry).
+ * token and retry), and 204 with `headers` to a CORS preflight (`OPTIONS`).
  */
 export async function requireAppCheck(
   req: Request,
@@ -67,6 +67,11 @@ export async function requireAppCheck(
     headers,
   }: RequireAppCheckOptions = {},
 ): Promise<Response | null> {
+  // A browser's CORS preflight never carries the token, and a 401 to it fails
+  // the call it asks for. Answered, never null: the function does not run.
+  if (req.method === "OPTIONS") {
+    return new Response(null, { status: 204, headers });
+  }
   const deny = (status: 401 | 503, error: string) =>
     Response.json({ error }, { status, headers });
   // Not app_check_required, which tells the app to drop its normal token.
