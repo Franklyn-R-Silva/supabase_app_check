@@ -1,1 +1,11 @@
-blank_issues_enabled: true
+blank_issues_enabled: false
+contact_links:
+  - name: 💬 Ask a question
+    url: https://github.com/Franklyn-R-Silva/supabase_app_check/discussions/categories/q-a
+    about: How do I…? Is this a bug? Ask here.
+  - name: 📚 Documentation
+    url: https://pub.dev/documentation/supabase_app_check/latest/
+    about: The README and the API reference.
+  - name: 🔒 Report a security problem
+    url: https://github.com/Franklyn-R-Silva/supabase_app_check/security/advisories/new
+    about: Privately, as SECURITY.md describes. Never in a public issue.

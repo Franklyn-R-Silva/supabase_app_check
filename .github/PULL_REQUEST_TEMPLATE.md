@@ -11,7 +11,8 @@
      consume() accept, say so: app versions already installed and deployed
      functions keep calling them. -->
 
-Closes #
+<!-- If an issue covers this, link it: "Closes #123". A small fix doesn't
+     need an issue; the description above is enough. -->
 
 ## How it is tested
 
