@@ -17,3 +17,15 @@ body:
     attributes:
       label: Proposed solution
       description: Optional. Say if you'd like to send the PR yourself.
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives
+      description: Optional. Other ways you considered, or how you work around it today.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before you submit
+      options:
+        - label: I searched the [existing issues](https://github.com/Franklyn-R-Silva/supabase_app_check/issues?q=is%3Aissue) and this is not one of them.
+          required: true
