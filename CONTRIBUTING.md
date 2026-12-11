@@ -170,7 +170,7 @@ they are green:
 
 | Check | What it runs |
 |---|---|
-| `flutter` | format, `flutter analyze --fatal-infos`, `flutter pub publish --dry-run`, the Dart suite |
+| `flutter` | format, `flutter analyze --fatal-infos`, `flutter pub publish --dry-run`, the Dart suite, which fails below 95% line coverage of `lib/` |
 | `android` | builds the example APK, which compiles the plugin's Kotlin |
 | `ios` | builds the example app without signing, which compiles the plugin's Swift |
 | `sql` | `tool/test_sql.sh` on Postgres 17 |

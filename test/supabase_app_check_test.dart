@@ -617,6 +617,32 @@ void main() {
       expect(headers(backend.appRequests), ['token-1', 'token-1']);
     });
 
+    clockTest('a malformed Date header leaves the device clock', () async {
+      final backend = FakeBackend()
+        ..exchangeAnswers.add(
+          jsonResponse(
+            {
+              'token': 'token-1',
+              'expiresAt': now.add(const Duration(hours: 1)).toIso8601String(),
+            },
+            headers: {'date': 'yesterday'},
+          ),
+        );
+      final client = appCheck(backend, FakeProvider());
+
+      await client.get(todos);
+      now = now.add(const Duration(minutes: 54, seconds: 59));
+      await client.get(todos);
+      expect(backend.exchanges, hasLength(1));
+
+      now = now.add(const Duration(seconds: 2));
+      await client.get(todos); // still token-1; the refresh runs meanwhile
+      await pumpEventQueue();
+
+      expect(backend.exchanges, hasLength(2));
+      expect(headers(backend.appRequests), ['token-1', 'token-1', 'token-1']);
+    });
+
     clockTest('a device clock moved back drops the token', () async {
       final backend = FakeBackend();
       final client = appCheck(backend, FakeProvider());
@@ -757,6 +783,31 @@ void main() {
       ]);
     });
 
+    clockTest('an answer with no usable token sends none, backs off', () async {
+      for (final answer in [
+        // A 200 from something other than the function.
+        jsonResponse(['token-1']),
+        jsonResponse(
+          {
+            'token': 'expired',
+            'expiresAt': now
+                .subtract(const Duration(minutes: 1))
+                .toIso8601String(),
+          },
+          headers: {'date': formatHttpDate(now)},
+        ),
+      ]) {
+        final backend = FakeBackend()..exchangeAnswers.add(answer);
+        final client = appCheck(backend, FakeProvider());
+
+        await client.get(todos);
+        await client.get(todos); // backing off: no new exchange
+
+        expect(backend.exchanges, hasLength(1));
+        expect(headers(backend.appRequests), [null, null]);
+      }
+    });
+
     clockTest('unknown_key: deletes the key and attests a new one', () async {
       final backend = FakeBackend()..exchangeAnswers.add(unknownKey);
       final provider = FakeProvider([
@@ -859,6 +910,19 @@ void main() {
         'token-2',
       ]);
       expect(backend.exchanges, hasLength(2));
+    });
+
+    clockTest('a 401 that is not JSON goes back as it is, unsent', () async {
+      final backend = FakeBackend()
+        ..app = (_) => http.Response('Unauthorized', 401);
+      final client = appCheck(backend, FakeProvider());
+
+      final response = await client.get(todos);
+
+      expect(response.statusCode, 401);
+      expect(response.body, 'Unauthorized');
+      expect(headers(backend.appRequests), ['token-1']);
+      expect(backend.exchanges, hasLength(1));
     });
 
     clockTest('a rejected resend backs off instead of exchanging', () async {
@@ -1091,6 +1155,19 @@ void main() {
       });
     });
 
+    test('close closes the client it sends through', () {
+      final inner = RecordingClient(FakeBackend().client);
+
+      SupabaseAppCheck.initialize(
+        url: projectUrl,
+        publishableKey: anonKey,
+        provider: FakeProvider(),
+        httpClient: inner,
+      ).close();
+
+      expect(inner.closed, isTrue);
+    });
+
     group('picks the provider for the platform', () {
       tearDown(() => debugDefaultTargetPlatformOverride = null);
 
@@ -1303,12 +1380,17 @@ class FakeProvider implements AppAttestProvider {
 }
 
 /// Sends through [inner] and keeps each request as the caller built it, which
-/// [MockClient] does not (it hands its handler a copy).
+/// [MockClient] does not (it hands its handler a copy), and whether it was
+/// closed.
 class RecordingClient extends http.BaseClient {
   RecordingClient(this.inner);
 
   final http.Client inner;
   final requests = <http.BaseRequest>[];
+  var closed = false;
+
+  @override
+  void close() => closed = true;
 
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) {
