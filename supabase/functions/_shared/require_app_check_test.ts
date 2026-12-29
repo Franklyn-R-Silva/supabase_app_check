@@ -218,6 +218,8 @@ Deno.test("consume: a limited-use token passes once, asked every time", async ()
     "limited_use_token_required",
   );
   assertEquals(db.calls, [`consume ${token}`, `consume ${token}`]);
+  // Nor did using it up cache it as a normal token.
+  await assertDenied(await db.check(token), 401, "app_check_required");
 });
 
 Deno.test("consume: a normal token is refused, even one in the cache", async () => {

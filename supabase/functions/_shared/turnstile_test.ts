@@ -71,6 +71,8 @@ Deno.test("a token made for another challenge, or none, is challenge_mismatch", 
   // Fail closed: no challenge to compare matches nothing, not a missing cData.
   const cloudflare = fakeCloudflare(() => Response.json(passed()));
   await assertFails("challenge_mismatch", () => cloudflare.run(""));
+  const empty = fakeCloudflare(() => Response.json(passed("")));
+  await assertFails("challenge_mismatch", () => empty.run(""));
 });
 
 Deno.test("a token Cloudflare rejects is bad_token or token_expired", async () => {

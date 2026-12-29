@@ -276,7 +276,8 @@ class TurnstileProvider implements AppCheckProvider {
 /// When no token can be had (attestation or exchange failed, or took longer
 /// than 15 seconds), the request goes out without the header and the backend
 /// decides; refreshes then back off from 30 seconds up to 32 minutes, though
-/// a network error before attesting does not lengthen it. They also back off
+/// a network error before attesting, or no challenge within 10 seconds, does
+/// not lengthen it. They also back off
 /// when the backend rejects a fresh token too. Exchanges run one at a time, so
 /// a refresh queued behind [getLimitedUseToken] exchanges waits for them
 /// first; one that times out after 15 seconds is no longer waited for, though
@@ -408,13 +409,13 @@ class SupabaseAppCheck extends http.BaseClient {
                     !url.path.startsWith('${_url.path}/auth/v1/') ||
                 url.host == _storageHost) &&
             url.port == _url.port
-        ? await getToken()
+        ? await _tokenFor(request)
         : null;
     final (response, rejected) = await _send(request, token);
     if (!rejected) return response;
     // A concurrent request may have replaced the token already.
     if (_token?.value == token) _token = null;
-    final retryToken = await getToken();
+    final retryToken = await _tokenFor(request);
     if (retryToken == null) return response;
     final (retried, rejectedAgain) = await _send(
       _copy(request as http.Request),
@@ -429,6 +430,16 @@ class SupabaseAppCheck extends http.BaseClient {
     }
     return retried;
   }
+
+  /// [getToken], or `null` as soon as the caller aborts [request]: the client
+  /// it then goes to fails it as aborted.
+  Future<String?> _tokenFor(http.BaseRequest request) => switch (request) {
+    http.Abortable(:final abortTrigger?) => Future.any([
+      getToken(),
+      abortTrigger.then((_) => null),
+    ]),
+    _ => getToken(),
+  };
 
   /// Sends [request] with [token], and whether the backend answered
   /// `401 app_check_required` to a request that can be sent again.
@@ -512,8 +523,12 @@ class SupabaseAppCheck extends http.BaseClient {
     // A debug token is bound to no challenge, so none is asked for.
     if (provider is! DebugProvider) {
       try {
-        challenge = (await _post('challenge')).json['challenge'] as String;
-      } on http.ClientException catch (e) {
+        final response = await _post('challenge').timeout(_challengeTimeout);
+        challenge = response.json['challenge'] as String;
+      } on Exception catch (e) {
+        // An answer, even an unusable one, is the backend's.
+        if (e is _Rejected || e is FormatException) rethrow;
+        // Not only ClientException: a hang, or dart:io's HandshakeException.
         throw _Offline(e);
       }
     }
@@ -618,6 +633,8 @@ class SupabaseAppCheck extends http.BaseClient {
 const _header = 'x-app-check';
 const _refreshEarly = Duration(minutes: 5);
 const _timeout = Duration(seconds: 15);
+// Under _timeout, which cannot tell a hung network from a hung attestation.
+const _challengeTimeout = Duration(seconds: 10);
 const _maxBackOff = Duration(seconds: 30 << 6);
 
 typedef _Token = ({
@@ -632,7 +649,7 @@ typedef _Response = ({Map<String, Object?> json, Map<String, String> headers});
 final class _Offline implements Exception {
   _Offline(this.error);
 
-  final http.ClientException error;
+  final Exception error;
 
   @override
   String toString() => '$error';

@@ -48,6 +48,7 @@ context7.json
 # the package; the README banner loads from GitHub.
 screenshots/*
 !screenshots/banner.png
+!screenshots/demo.gif
 
 # Tooling and tests for working on this repo. supabase/app_check.sql and the
 # Edge Function code are NOT listed: apps copy them into their own project.
