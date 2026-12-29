@@ -1,6 +1,10 @@
 // Run with tool/test_deno.sh. Fixtures: app_attest_fixtures.ts.
 import { assertEquals, assertThrows } from "jsr:@std/assert@1.0.19";
 import { decodeCbor, encodeCbor } from "jsr:@std/cbor@0.1.10";
+import { AsnConvert } from "npm:@peculiar/asn1-schema@3.0.0";
+import { Certificate } from "npm:@peculiar/asn1-x509@3.0.0";
+import { p384 } from "npm:@noble/curves@2.4.0/nist.js";
+import { sha256 } from "npm:@noble/hashes@2.4.0/sha2.js";
 import {
   AppAttestError,
   type AppAttestFailure,
@@ -69,6 +73,16 @@ Deno.test("garbage is bad_format", () => {
     () => verifyAttestation({ ...dev, attestationObject: notACert }),
     "bad_format",
   );
+  const otherFormat = mutated((o) => o.fmt = "packed");
+  throws(
+    () => verifyAttestation({ ...dev, attestationObject: otherFormat }),
+    "bad_format",
+  );
+  const threeCerts = mutated((o) => o.attStmt.x5c.push(o.attStmt.x5c[1]));
+  throws(
+    () => verifyAttestation({ ...dev, attestationObject: threeCerts }),
+    "bad_format",
+  );
 });
 
 Deno.test("wrong challenge", () => {
@@ -128,10 +142,41 @@ Deno.test("broken chain", () => {
   );
 });
 
+Deno.test("a chain that does not end at Apple's root", () => {
+  // A forger's own intermediate: Apple's, with the forger's key in it, which
+  // then signs the credential certificate. Only the root's signature is wrong.
+  const { secretKey, publicKey } = p384.keygen();
+  const forged = mutated((o) => {
+    const [cred, ca] = o.attStmt.x5c.map((der: Uint8Array) =>
+      AsnConvert.parse(der, Certificate)
+    );
+    ca.tbsCertificate.subjectPublicKeyInfo.subjectPublicKey = p384.Point
+      .fromBytes(publicKey).toBytes(false).slice().buffer;
+    ca.tbsCertificateRaw = undefined;
+    cred.signatureValue = p384.sign(
+      sha256(new Uint8Array(cred.tbsCertificateRaw)),
+      secretKey,
+      { prehash: false, format: "der" },
+    ).slice().buffer;
+    o.attStmt.x5c = [cred, ca].map((cert) =>
+      new Uint8Array(AsnConvert.serialize(cert))
+    );
+  });
+  throws(
+    () => verifyAttestation({ ...dev, attestationObject: forged }),
+    "chain_invalid",
+  );
+});
+
 Deno.test("expired chain", () => {
   // The development credential certificate expired on 2025-01-08.
   throws(
     () => verifyAttestation({ ...dev, now: new Date("2025-02-01T00:00:00Z") }),
+    "cert_expired",
+  );
+  // Nor is it valid before it was issued.
+  throws(
+    () => verifyAttestation({ ...dev, now: new Date("2023-01-01T00:00:00Z") }),
     "cert_expired",
   );
 });

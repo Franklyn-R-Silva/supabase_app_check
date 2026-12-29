@@ -819,6 +819,25 @@ Deno.test("an unknown, used or expired challenge is 401 before Google or Apple",
   assertEquals([google.calls, db.keys.size, db.tokens.length], [0, 0, 0]);
 });
 
+Deno.test("a consumed-challenge answer other than true is a refusal", async () => {
+  for (const answer of [null, 1, "true", {}]) {
+    const { db, google, call, challenge } = backend();
+    const c = challenge();
+    google.payload = verdict(c);
+    db.fixed.set("app_check_consume_challenge", answer);
+    assertEquals(
+      await call("exchange", {
+        platform: "android",
+        challenge: c,
+        integrityToken: "t",
+      }),
+      { status: 401, body: { error: "bad_challenge" } },
+      JSON.stringify(answer),
+    );
+    assertEquals(db.tokens.length, 0);
+  }
+});
+
 Deno.test("a malformed request is 400 and leaves the challenge unused", async () => {
   const { db, challenge, call } = backend();
   const c = challenge();

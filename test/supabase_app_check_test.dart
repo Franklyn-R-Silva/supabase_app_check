@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show HandshakeException;
 
 import 'package:clock/clock.dart';
 import 'package:fake_async/fake_async.dart';
@@ -449,6 +450,7 @@ void main() {
         'https://api.example.com/v1/charge',
         'https://ref.supabase.co.example.com/rest/v1/todos',
         'http://ref.supabase.co/rest/v1/todos',
+        'http://ref.supabase.co:443/rest/v1/todos',
         'https://ref.supabase.co:8443/rest/v1/todos',
       ]) {
         await client.get(Uri.parse(url));
@@ -456,7 +458,10 @@ void main() {
       expect(backend.exchanges, isEmpty);
       await client.get(Uri.parse('https://REF.supabase.co:443/rest/v1/todos'));
 
-      expect(headers(backend.appRequests), [null, null, null, null, 'token-1']);
+      expect(headers(backend.appRequests), [
+        ...List.filled(5, null),
+        'token-1',
+      ]);
     });
 
     clockTest('Auth requests neither wait for nor carry the token', () async {
@@ -688,6 +693,40 @@ void main() {
       expect(headers(backend.appRequests).last, 'token-1');
     });
 
+    clockTest('a failed TLS handshake is offline too', () async {
+      // http wraps socket errors in a ClientException, but not dart:io's
+      // HandshakeException: a captive portal, for example.
+      final backend = FakeBackend()
+        ..onChallenge = () => throw const HandshakeException();
+      final client = appCheck(backend, FakeProvider());
+      for (var i = 0; i < 7; i++) {
+        expect(await client.getToken(), isNull);
+        now = now.add(const Duration(seconds: 30));
+      }
+
+      expect(backend.challenges, hasLength(7));
+    });
+
+    test('a challenge that hangs is offline too', () {
+      fakeAsync((async) {
+        final backend = FakeBackend()
+          ..onChallenge = () => Completer<void>().future;
+        final client = appCheck(backend, FakeProvider());
+        for (var i = 0; i < 7; i++) {
+          unawaited(client.getToken());
+          async.elapse(const Duration(seconds: 10 + 30));
+        }
+
+        backend.onChallenge = () {};
+        String? token;
+        unawaited(client.getToken().then((t) => token = t));
+        async.flushMicrotasks();
+
+        expect(backend.challenges, hasLength(8));
+        expect(token, 'token-1');
+      });
+    });
+
     clockTest('a network error after attesting grows the backoff', () async {
       // The challenge goes through; the exchange, once attested, does not.
       final backend = FakeBackend()
@@ -722,6 +761,49 @@ void main() {
       await client.get(todos);
 
       expect(headers(backend.appRequests), [null, null, null, null, 'token-1']);
+    });
+
+    clockTest('a new token starts the backoff over', () async {
+      final provider = FakeProvider([
+        platformError('-2'),
+        platformError('-2'),
+        const PlayIntegrityToken('integrity'),
+        platformError('-2'),
+      ]);
+      final client = appCheck(FakeBackend(), provider);
+      expect(await client.getToken(), isNull); // next try in 30 s
+      now = now.add(const Duration(seconds: 30));
+      expect(await client.getToken(), isNull); // next try in 60 s
+      now = now.add(const Duration(seconds: 60));
+      expect(await client.getToken(), 'token-1');
+
+      now = now.add(const Duration(hours: 2));
+      expect(await client.getToken(), isNull); // 30 s again, not 2 min
+      now = now.add(const Duration(seconds: 30));
+
+      expect(await client.getToken(), 'token-2');
+    });
+
+    clockTest('a short-lived token refreshes halfway, not each time', () async {
+      final backend = FakeBackend()
+        ..exchangeAnswers.add(
+          jsonResponse({
+            'token': 'short',
+            'expiresAt': now.add(const Duration(minutes: 4)).toIso8601String(),
+          }),
+        );
+      final client = appCheck(backend, FakeProvider());
+
+      await client.getToken();
+      now = now.add(const Duration(seconds: 119));
+      await client.getToken();
+      await pumpEventQueue();
+      expect(backend.exchanges, hasLength(1));
+      now = now.add(const Duration(seconds: 1));
+      expect(await client.getToken(), 'short');
+      await pumpEventQueue();
+
+      expect(backend.exchanges, hasLength(2));
     });
 
     clockTest('unavailable, another 401 or a 5xx keeps the key', () async {
@@ -837,6 +919,24 @@ void main() {
         ],
       );
       expect(headers(backend.appRequests), ['token-1']);
+    });
+
+    clockTest('unknown_key: the second try is limited-use as well', () async {
+      final backend = FakeBackend()..exchangeAnswers.add(unknownKey);
+      final provider = FakeProvider([
+        AppAttestAssertion('old-key', bytes),
+        AppAttestAttestation('new-key', bytes),
+      ]);
+
+      expect(await appCheck(backend, provider).getLimitedUseToken(), 'token-1');
+
+      expect(
+        [
+          for (final call in backend.exchanges)
+            jsonDecode(call.body)['limitedUse'],
+        ],
+        [true, true],
+      );
     });
 
     clockTest('unknown_key for the new key too: gives up, no loop', () async {
@@ -969,6 +1069,70 @@ void main() {
       expect(headers(backend.appRequests).skip(14), ['token-2', 'token-3']);
     });
 
+    clockTest('an accepted resend starts that backoff over', () async {
+      final rejected = {'token-1', 'token-2', 'token-4'};
+      final backend = FakeBackend()
+        ..app = (r) => rejected.contains(r.headers['x-app-check'])
+            ? jsonResponse({'error': 'app_check_required'}, status: 401)
+            : jsonResponse({'sent': true});
+      final client = appCheck(backend, FakeProvider());
+
+      await client.get(todos); // token-1, token-2 rejected: 30 s backoff
+      now = now.add(const Duration(seconds: 30));
+      await client.get(todos); // token-2 rejected, token-3 accepted
+      rejected.add('token-3');
+      await client.get(todos); // token-3, token-4 rejected: 30 s again
+      now = now.add(const Duration(seconds: 30));
+      final response = await client.get(todos);
+
+      expect(response.statusCode, 200);
+      expect(headers(backend.appRequests).last, 'token-5');
+    });
+
+    clockTest('a late rejection keeps the token that replaced it', () async {
+      final gate = Completer<void>();
+      final backend = FakeBackend();
+      backend.app = (r) async {
+        if (r.url == sendEmail) await gate.future;
+        return r.headers['x-app-check'] == 'token-1'
+            ? jsonResponse({'error': 'app_check_required'}, status: 401)
+            : jsonResponse({'sent': true});
+      };
+      final client = appCheck(backend, FakeProvider());
+
+      final slow = client.post(sendEmail, body: '{}');
+      await client.get(todos); // token-1 rejected, token-2 accepted
+      gate.complete();
+
+      expect((await slow).statusCode, 200);
+      expect(backend.exchanges, hasLength(2));
+    });
+
+    clockTest('an abort does not wait for the token', () async {
+      final abort = Completer<void>();
+      final request = http.AbortableRequest(
+        'GET',
+        todos,
+        abortTrigger: abort.future,
+      );
+      final sent = RecordingClient(FakeBackend().client);
+      final client = SupabaseAppCheck.initialize(
+        url: projectUrl,
+        publishableKey: anonKey,
+        provider: HungProvider(),
+        httpClient: sent,
+      );
+      unawaited(client.send(request));
+      await pumpEventQueue();
+      expect(sent.requests, isNot(contains(request)));
+
+      abort.complete();
+      await pumpEventQueue();
+
+      // The client it goes to fails it as aborted.
+      expect(sent.requests, contains(request));
+    });
+
     clockTest('the resend keeps the caller abort trigger', () async {
       final backend = FakeBackend();
       var calls = 0;
@@ -983,7 +1147,12 @@ void main() {
         publishableKey: anonKey,
         provider: FakeProvider(),
         httpClient: sent,
-      ).send(http.AbortableRequest('POST', sendEmail, abortTrigger: abort));
+      ).send(
+        http.AbortableRequest('POST', sendEmail, abortTrigger: abort)
+          ..followRedirects = false
+          ..maxRedirects = 1
+          ..persistentConnection = false,
+      );
 
       final [_, resent] = [
         for (final r in sent.requests)
@@ -997,6 +1166,9 @@ void main() {
           same(abort),
         ),
       );
+      expect(resent.followRedirects, isFalse);
+      expect(resent.maxRedirects, 1);
+      expect(resent.persistentConnection, isFalse);
     });
 
     clockTest('does not resend an upload, whose body is a stream', () async {
@@ -1312,8 +1484,11 @@ class FakeBackend {
   /// Answers to `exchange`, in order. Then a new token, valid for an hour.
   final exchangeAnswers = <http.Response>[];
 
-  http.Response Function(http.Request request) app = (_) =>
+  FutureOr<http.Response> Function(http.Request request) app = (_) =>
       jsonResponse(<Object>[]);
+
+  /// Runs before each challenge is answered: may hang, or throw.
+  FutureOr<void> Function() onChallenge = () {};
 
   /// Which calls fail as on a device with no network.
   bool Function(http.Request request) offline = (_) => false;
@@ -1323,6 +1498,7 @@ class FakeBackend {
   late final client = MockClient((request) async {
     requests.add(request);
     if (offline(request)) throw http.ClientException('offline', request.url);
+    if (request.url.path.endsWith('/app-check/challenge')) await onChallenge();
     return switch (request.url.path) {
       '/functions/v1/app-check/challenge' => jsonResponse({
         'challenge': 'challenge-${challenges.length}',

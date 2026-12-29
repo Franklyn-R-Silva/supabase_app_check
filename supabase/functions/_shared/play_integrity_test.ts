@@ -270,6 +270,26 @@ Deno.test("decodes through Google and reuses the access token", async () => {
   assertEquals(google.calls, { token: 1, decode: 2 });
 });
 
+Deno.test("asks for a new access token a minute before it expires", async () => {
+  const google = await fakeGoogle(() =>
+    json({ tokenPayloadExternal: payload() })
+  );
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  try {
+    await google.run(); // expires_in: 3599
+    now += 3_538_000;
+    await google.run();
+    assertEquals(google.calls, { token: 1, decode: 2 });
+    now += 1_000;
+    await google.run();
+    assertEquals(google.calls, { token: 2, decode: 3 });
+  } finally {
+    Date.now = realNow;
+  }
+});
+
 Deno.test("keeps the package name inside its URL path segment", async () => {
   const google = await fakeGoogle(
     () => json({ tokenPayloadExternal: payload() }),
