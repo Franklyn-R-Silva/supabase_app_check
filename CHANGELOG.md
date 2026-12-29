@@ -1,11 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.1.2
 
 ### Fixes
 
 - **A request's own timeout or abort works while it waits for a token.** The client held an aborted request (postgrest's `requestTimeout` and `abortSignal`, `functions.invoke`'s `abortSignal`) until the attestation finished or gave up, 15 seconds or more. It now stops waiting at once. (#73)
 - **A bad connection no longer locks a device out for up to 32 minutes.** A challenge request that hung, or failed its TLS handshake (a captive portal), doubled the back-off as a failed attestation does, though nothing had been attested. It now counts as being offline: the next try is 30 seconds later, every time. The challenge gets 10 of the exchange's 15 seconds. (#74)
+
+### Documentation
+
+- **The example app shows App Check at work**: the same query with and without a token. `tool/demo.sh`, in the repository, runs it on your machine against the real SQL file and Edge Function, with no Supabase project. The example also runs on the web and takes a debug token. (#77)
 
 ## 0.1.1
 

@@ -30,6 +30,12 @@ Your anon (publishable) key ships inside every install of your app, so any scrip
   <a href="https://github.com/Franklyn-R-Silva/supabase_app_check/blob/main/CHANGELOG.md">Changelog</a>
 </p>
 
+<p align="center">
+  <img src="https://raw.githubusercontent.com/Franklyn-R-Silva/supabase_app_check/main/screenshots/demo.gif" alt="The example app runs the same query twice. With only the anon key it sends no x-app-check header and gets no rows; through SupabaseAppCheck it sends a token and gets the row." width="640">
+</p>
+
+The [example app](example), recorded against this repository's SQL file and Edge Function. Run it yourself in one command, with no Supabase project: clone the repository and run [`tool/demo.sh`](https://github.com/Franklyn-R-Silva/supabase_app_check/blob/main/tool/demo.sh) (it needs Docker, Flutter and openssl), then open http://localhost:8000. A browser on localhost cannot attest, so the demo uses the [debug provider](https://github.com/Franklyn-R-Silva/supabase_app_check/blob/main/docs/recipes.md#debug-provider).
+
 ## How it works
 
 ```
@@ -39,8 +45,10 @@ POST challenge  -------------> issue_challenge()  ----------------> challenges: 
 attest the challenge
   Android: Play Integrity token, requestHash = SHA-256(challenge)
   iOS: App Attest attestation (new key) or assertion (later)
+  web: Turnstile token, cData = challenge
 POST exchange   -------------> consume the challenge, then verify
-                               with Google, or Apple's root CA  --> issue_token(): only its SHA-256 is kept
+                               with Google, Apple's root CA
+                               or Cloudflare  -------------------> issue_token(): only its SHA-256 is kept
                 <------------- {"token", "expiresAt"}: 1 hour
 
 any request, x-app-check: <token>  -------------------------------> RLS: (select app_check.verified())
@@ -49,7 +57,7 @@ any request, x-app-check: <token>  -------------------------------> RLS: (select
 
 1. **Challenge.** The app asks the `app-check` Edge Function for a challenge: 43 random characters, valid for 5 minutes and for one exchange.
 2. **Attestation.** The app binds the challenge into a platform attestation: a Play Integrity token whose `requestHash` is the challenge's SHA-256, or an App Attest attestation (a new key) or assertion (an attested key) over it. On the web, a Cloudflare Turnstile token whose `cData` is the challenge.
-3. **Exchange.** The function consumes the challenge, verifies the attestation (with Google's `decodeIntegrityToken` and the verdict, or Apple's certificate chain and the key's counter) and returns an App Check token valid for one hour.
+3. **Exchange.** The function consumes the challenge, verifies the attestation (Google's `decodeIntegrityToken` and the verdict, Apple's certificate chain and the key's counter, or Turnstile's siteverify) and returns an App Check token valid for one hour.
 4. **`x-app-check`.** `SupabaseAppCheck`, the `http.Client` you pass to `Supabase.initialize`, sends the token in the `x-app-check` header and gets a new one 5 minutes before it expires.
 5. **RLS.** `app_check.verified()` reads the header from `request.headers`, which PostgREST and Storage set, and looks the token up, so a policy can require it: `using ((select app_check.verified()) and ...)`. [`requireAppCheck()`](https://github.com/Franklyn-R-Silva/supabase_app_check/blob/main/docs/recipes.md#require-app-check-in-your-edge-functions) does the same for Edge Functions. Realtime is the exception: see [Protected surfaces](https://github.com/Franklyn-R-Silva/supabase_app_check/blob/main/docs/security.md#protected-surfaces).
 
@@ -106,7 +114,7 @@ PostgREST, Storage and Functions requests to your project now carry the `x-app-c
 
 The package depends on `http`, not on `supabase_flutter`, so it does not pin your `supabase_flutter` version (older versions name the key `anonKey`).
 
-The [example app](example) runs this setup against one table.
+The [example app](example) runs this setup against one table, next to the same query without it.
 
 ### One RLS policy
 
