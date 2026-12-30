@@ -6,6 +6,8 @@
 // service_role-only public wrappers in supabase/app_check.sql, over PostgREST
 // rpc.
 import {
+  APP_VERDICTS,
+  type AppVerdict,
   decodeIntegrityToken,
   DEVICE_VERDICTS,
   type DeviceVerdict,
@@ -542,6 +544,13 @@ function androidConfig(env: (name: string) => string | undefined) {
       `PLAY_INTEGRITY_DEVICE_VERDICT must be one of ${DEVICE_VERDICTS}`,
     );
   }
+  const requiredAppVerdict = (env("PLAY_INTEGRITY_APP_VERDICT") ||
+    "PLAY_RECOGNIZED") as AppVerdict;
+  if (!APP_VERDICTS.includes(requiredAppVerdict)) {
+    throw new Error(
+      `PLAY_INTEGRITY_APP_VERDICT must be one of ${APP_VERDICTS}`,
+    );
+  }
   let serviceAccount: Partial<ServiceAccount> | undefined;
   try {
     serviceAccount = JSON.parse(secret(env, "PLAY_INTEGRITY_SERVICE_ACCOUNT"));
@@ -561,6 +570,7 @@ function androidConfig(env: (name: string) => string | undefined) {
     packageName,
     certificateSha256Digest,
     requiredDeviceVerdict,
+    requiredAppVerdict,
     serviceAccount: serviceAccount as ServiceAccount,
   };
 }

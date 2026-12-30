@@ -50,9 +50,10 @@ Every request is first counted against its address ([rate limit](#rate-limit-and
 | Secret | Platform | Value |
 | --- | --- | --- |
 | `PLAY_INTEGRITY_PACKAGE_NAME` | Android | The package name, `com.example.app`. Also the `app_id` of the tokens. |
-| `PLAY_INTEGRITY_CERTIFICATE_DIGEST` | Android | SHA-256 of the app signing certificate, base64url without padding (43 characters), as Google writes it in the verdict. See [Google Cloud and Play Console](platforms.md#google-cloud-and-play-console) for the conversion from Play Console's hex. |
-| `PLAY_INTEGRITY_SERVICE_ACCOUNT` | Android | The JSON key of a service account of the Google Cloud project linked to the app in Play Console. |
+| `PLAY_INTEGRITY_CERTIFICATE_DIGEST` | Android | SHA-256 of the app signing certificate, base64url without padding (43 characters), as Google writes it in the verdict. See [Google Cloud and Play Console](platforms.md#google-cloud-and-play-console) for the conversion from Play Console's hex, and [Apps installed outside Google Play](platforms.md#apps-installed-outside-google-play) for which certificate an APK has. |
+| `PLAY_INTEGRITY_SERVICE_ACCOUNT` | Android | The JSON key of a service account of the app's Google Cloud project, the one `cloudProjectNumber` names. |
 | `PLAY_INTEGRITY_DEVICE_VERDICT` | Android, optional | The weakest device label accepted: `MEETS_BASIC_INTEGRITY`, `MEETS_DEVICE_INTEGRITY` (default) or `MEETS_STRONG_INTEGRITY`. |
+| `PLAY_INTEGRITY_APP_VERDICT` | Android, optional | The weakest app verdict accepted: `PLAY_RECOGNIZED` (default) or `UNRECOGNIZED_VERSION`, for an app signed by you and installed outside Google Play. The package name and the certificate are checked either way. See [Apps installed outside Google Play](platforms.md#apps-installed-outside-google-play). |
 | `APP_ATTEST_APP_ID` | iOS | `TEAMID.bundle.id`. Also the `app_id` of the tokens and keys. |
 | `APP_ATTEST_ENVIRONMENT` | iOS, optional | `production` (default; TestFlight and the App Store) or `development` (Xcode builds without the production entitlement). See [Apple](platforms.md#apple). |
 | `TURNSTILE_SECRET_KEY` | Web | The Turnstile widget's secret key. See [Web](platforms.md#web-cloudflare-turnstile). |
@@ -150,6 +151,6 @@ Failures are `PlatformException`s on Android and iOS; on the web, a `TimeoutExce
 
 Byte inputs are raw `Uint8Array`s: decode base64 first. A failed check throws `AppAttestError` with a short `reason` such as `nonce_mismatch` or `counter_replay`. The functions do not issue or consume challenges.
 
-[`supabase/functions/_shared/play_integrity.ts`](../supabase/functions/_shared/play_integrity.ts) has `decodeIntegrityToken()`, which calls Google with the service account (5 seconds per call), and `verifyVerdict()`, which checks the package name, request hash, a token under 5 minutes old, `PLAY_RECOGNIZED`, the signing certificate and the device label, and throws `PlayIntegrityError` with a `reason`.
+[`supabase/functions/_shared/play_integrity.ts`](../supabase/functions/_shared/play_integrity.ts) has `decodeIntegrityToken()`, which calls Google with the service account (5 seconds per call), and `verifyVerdict()`, which checks the package name, request hash, a token under 5 minutes old, the app verdict (`PLAY_RECOGNIZED` unless `requiredAppVerdict` is `UNRECOGNIZED_VERSION`), the signing certificate and the device label, and throws `PlayIntegrityError` with a `reason`.
 
 [`supabase/functions/_shared/turnstile.ts`](../supabase/functions/_shared/turnstile.ts) has `verifyTurnstile({ token, secret, challenge })`, which asks Cloudflare's siteverify (5 seconds), checks that the token passed and that its `cData` is the challenge, returns the hostname the widget ran on, and throws `TurnstileError` with a `reason`; a wrong secret or a Cloudflare failure is a plain `Error`.

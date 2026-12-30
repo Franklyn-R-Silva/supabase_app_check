@@ -83,8 +83,9 @@ final class AppAttestAssertion extends AppCheckAttestation {
 
 /// Android: the Play Integrity Standard API.
 class PlayIntegrityProvider implements AppCheckProvider {
-  /// Creates a provider for the Google Cloud project linked to the app in
-  /// Play Console.
+  /// Creates a provider for the app's Google Cloud project, the one with the
+  /// Play Integrity API enabled. An app on Google Play also links it in Play
+  /// Console.
   PlayIntegrityProvider({required this.cloudProjectNumber});
 
   /// The Google Cloud project number (not the project id).

@@ -31,7 +31,7 @@ flutter run \
 
 The second card shows the note when its request carried a valid token. The first, which never sends one, always says "rows: none".
 
-- **Android:** the function accepts only builds that Google Play recognizes, so install the app from a Play Console testing track, and link the Cloud project there (Protected with Play > Play Integrity API > Link Cloud project).
+- **Android:** by default the function accepts only builds that Google Play recognizes, so install the app from a Play Console testing track, and link the Cloud project there (Protected with Play > Play Integrity API > Link Cloud project).
 - **iOS:** `ios/Runner/Runner.entitlements` turns on App Attest in Apple's `development` environment, so set `APP_ATTEST_ENVIRONMENT=development` on the function. Set your team in Xcode; the App ID needs the App Attest capability.
 
 - **Web:** the widget's hostnames must include the one you serve the app from ([Web](https://github.com/Franklyn-R-Silva/supabase_app_check/blob/main/docs/platforms.md#web-cloudflare-turnstile)).

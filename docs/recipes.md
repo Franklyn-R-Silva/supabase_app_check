@@ -192,7 +192,7 @@ These are exchanges, not devices: a verified device exchanges about once an hour
 **It is safe to enforce when**, over at least a week:
 
 1. The versions without `SupabaseAppCheck` are a share of active devices, in the stores' numbers, that you accept to lock out (or have force-updated).
-2. On each platform you ship, `verified` is nearly all exchanges. The rejections left are the ones App Check is for (`device_not_trusted`, `app_not_recognized`), not ones that point at your setup: many `certificate_mismatch`, `package_mismatch` or `app_id_mismatch` usually mean a wrong secret, and `aaguid_mismatch` a wrong `APP_ATTEST_ENVIRONMENT`.
+2. On each platform you ship, `verified` is nearly all exchanges. The rejections left are the ones App Check is for (`device_not_trusted`, `app_not_recognized`), not ones that point at your setup: many `certificate_mismatch`, `package_mismatch` or `app_id_mismatch` usually mean a wrong secret, and `aaguid_mismatch` a wrong `APP_ATTEST_ENVIRONMENT`. If you also ship the app outside Google Play, `app_not_recognized` is your own users until you [accept those builds](platforms.md#apps-installed-outside-google-play); after that, a repackaged copy shows up as `certificate_mismatch`.
 3. `unavailable` is close to zero. A steady share means a secret, the Play Integrity quota or the database, and enforcing then locks out users who did nothing wrong.
 
 Then enforce one table or function at a time, starting with what abuse costs you most, and keep the query above open for the first days.

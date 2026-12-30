@@ -361,6 +361,35 @@ Deno.test("android: a rejected verdict is 401 with its reason", async () => {
   assert(logs.includes("app-check: 401 bad_token"));
 });
 
+Deno.test("android: PLAY_INTEGRITY_APP_VERDICT lets in an app from outside Google Play", async () => {
+  const exchange = async (appVerdict: string | undefined) => {
+    const { google, challenge, call } = backend({
+      ...ENV,
+      PLAY_INTEGRITY_APP_VERDICT: appVerdict,
+    });
+    const c = challenge();
+    const payload = verdict(c);
+    payload.appIntegrity.appRecognitionVerdict = "UNRECOGNIZED_VERSION";
+    google.payload = payload;
+    return await call("exchange", {
+      platform: "android",
+      challenge: c,
+      integrityToken: "t",
+    });
+  };
+
+  for (const appVerdict of [undefined, "", "PLAY_RECOGNIZED"]) {
+    assertEquals(await exchange(appVerdict), {
+      status: 401,
+      body: { error: "app_not_recognized" },
+    });
+  }
+  assertEquals(await exchange("UNRECOGNIZED_VERSION"), {
+    status: 200,
+    body: TOKEN(1),
+  });
+});
+
 Deno.test("limitedUse: true gets a single-use token for 5 minutes, after the same checks", async () => {
   const { db, google, challenge, call } = backend();
   const exchange = (c: string, limitedUse: unknown) => {
@@ -895,6 +924,10 @@ Deno.test("missing or invalid secrets are a 503 that names them", async () => {
     [
       { PLAY_INTEGRITY_DEVICE_VERDICT: "MEETS_VIRTUAL_INTEGRITY" },
       "PLAY_INTEGRITY_DEVICE_VERDICT",
+    ],
+    [
+      { PLAY_INTEGRITY_APP_VERDICT: "UNEVALUATED" },
+      "PLAY_INTEGRITY_APP_VERDICT",
     ],
     [{ APP_ATTEST_APP_ID: undefined }, "APP_ATTEST_APP_ID"],
     [{ APP_ATTEST_ENVIRONMENT: "staging" }, "APP_ATTEST_ENVIRONMENT"],

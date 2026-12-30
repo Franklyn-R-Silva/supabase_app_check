@@ -3,6 +3,7 @@
 What each platform needs before real devices and browsers get tokens: the Google Cloud and Play Console side for Android, Apple's for iOS, and Cloudflare's for the web. Emulators, simulators and CI skip all of it with the [debug provider](recipes.md#debug-provider).
 
 - [Google Cloud and Play Console](#google-cloud-and-play-console)
+  - [Apps installed outside Google Play](#apps-installed-outside-google-play)
 - [Apple](#apple)
 - [Web (Cloudflare Turnstile)](#web-cloudflare-turnstile)
 
@@ -20,8 +21,33 @@ Google's Play Integrity docs give a daily quota, not a price.
    ```
 
 5. **Device verdict.** By default a device must have `MEETS_DEVICE_INTEGRITY`. `MEETS_BASIC_INTEGRITY` and `MEETS_STRONG_INTEGRITY` are labels you opt in to in Play Console (Protected with Play > Play Integrity API > Manage > Change responses). A device lists every label it meets, and the function accepts the one in `PLAY_INTEGRITY_DEVICE_VERDICT` or a stronger one, so requiring `MEETS_STRONG_INTEGRITY` without opting in refuses every device.
-6. **Test from Google Play.** Only builds that Google Play recognizes pass (`PLAY_RECOGNIZED`): install the app from a testing track. A build from `flutter run` or a sideloaded APK gets `app_not_recognized`; use the [debug provider](recipes.md#debug-provider) there.
+6. **Test from Google Play.** Only builds that Google Play recognizes pass (`PLAY_RECOGNIZED`): install the app from a testing track. A build from `flutter run` or a sideloaded APK gets `app_not_recognized`; use the [debug provider](recipes.md#debug-provider) there. If you ship the app outside Google Play, see [below](#apps-installed-outside-google-play).
 7. **Quota.** The default is 10,000 decodes a day per Cloud project, and every Android exchange with a valid challenge is one. To ask for more, link the project (step 2) and send Google's quota request form, as described in [Increase your daily maximum number of requests](https://developer.android.com/google/play/integrity/setup#increase-daily-max). The app must be on Google Play, and Google can take up to a week. Set a quota alert in the Google Cloud console so you hear about it before your users do: when the quota runs out, every genuine Android device gets 503 until the next day.
+
+### Apps installed outside Google Play
+
+For an app you sign and distribute yourself (a company APK, an app with its own updater, another store), Google's verdict is `UNRECOGNIZED_VERSION`, but it still brings the package name, the signing certificate and the device verdict. Accept it with:
+
+```sh
+supabase secrets set PLAY_INTEGRITY_APP_VERDICT=UNRECOGNIZED_VERSION
+```
+
+This needs the `app-check` function of a version after 0.1.2: an older copy ignores the secret and keeps answering `app_not_recognized`, so copy `supabase/functions/app-check` and `supabase/functions/_shared` again and redeploy.
+
+The package name, the certificate and the device verdict are checked as before, and `PLAY_RECOGNIZED` builds keep passing. Nothing changes in the Flutter client. What differs from the steps above:
+
+- **No Play Console.** Enable the Play Integrity API in the Cloud project (step 1), skip step 2, and pass that project's number as `cloudProjectNumber`. Steps 3 and 4 are the same, apart from the certificate. Without the link in Play Console you cannot opt in to `MEETS_BASIC_INTEGRITY` and `MEETS_STRONG_INTEGRITY`, so keep the default device verdict.
+- **Certificate.** `PLAY_INTEGRITY_CERTIFICATE_DIGEST` is the SHA-256 of the key that signs the APK, not Play Console's app signing key. This prints it in hex, for the conversion in step 4:
+
+  ```sh
+  apksigner verify --print-certs app-release.apk
+  ```
+
+  The secret takes one digest. An app that ships both on Google Play and as an APK usually has two certificates, Google's app signing key and yours, and only the builds signed with the one you set pass.
+- **Quota.** Google raises the 10,000 decodes a day only for apps on Google Play. A device exchanges about once an hour while the app runs, and once more each time the app starts again, because the token is kept only in memory. One that runs 8 hours a day without a restart spends about 8, so the default covers 1,200 devices at best. [Limited-use tokens](recipes.md#limited-use-tokens-for-sensitive-calls) spend one more each.
+- **Google Play services and the Play Store** must still be on the device: Play Integrity needs both.
+
+Any APK signed with that key passes, old versions and debug builds signed with it included: see the [threat model](security.md#threat-model).
 
 ## Apple
 
