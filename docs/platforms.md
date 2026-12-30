@@ -32,11 +32,12 @@ For an app you sign and distribute yourself (a company APK, an app with its own 
 supabase secrets set PLAY_INTEGRITY_APP_VERDICT=UNRECOGNIZED_VERSION
 ```
 
-This needs the `app-check` function of a version after 0.1.2: an older copy ignores the secret and keeps answering `app_not_recognized`, so copy `supabase/functions/app-check` and `supabase/functions/_shared` again and redeploy.
+This needs the `app-check` function of version 0.2.0 or newer: an older copy ignores the secret and keeps answering `app_not_recognized`, so copy `supabase/functions/app-check` and `supabase/functions/_shared` again and redeploy.
 
 The package name, the certificate and the device verdict are checked as before, and `PLAY_RECOGNIZED` builds keep passing. Nothing changes in the Flutter client. What differs from the steps above:
 
-- **No Play Console.** Enable the Play Integrity API in the Cloud project (step 1), skip step 2, and pass that project's number as `cloudProjectNumber`. Steps 3 and 4 are the same, apart from the certificate. Without the link in Play Console you cannot opt in to `MEETS_BASIC_INTEGRITY` and `MEETS_STRONG_INTEGRITY`, so keep the default device verdict.
+- **No Play Console.** Enable the Play Integrity API in the Cloud project (step 1), skip step 2, and pass that project's number as `cloudProjectNumber`. Steps 3 and 4 are the same, apart from the certificate.
+- **Device verdict.** Keep the default. On Android 13 and newer, Google returns `MEETS_BASIC_INTEGRITY` and `MEETS_STRONG_INTEGRITY` [only to apps that Google Play installed or updated](https://developer.android.com/google/play/integrity/verdicts#optional-device-labels), even with the opt-in of step 5. So `PLAY_INTEGRITY_DEVICE_VERDICT=MEETS_STRONG_INTEGRITY` refuses every APK install there with `device_not_trusted`, and `MEETS_BASIC_INTEGRITY` lets no more devices in.
 - **Certificate.** `PLAY_INTEGRITY_CERTIFICATE_DIGEST` is the SHA-256 of the key that signs the APK, not Play Console's app signing key. This prints it in hex, for the conversion in step 4:
 
   ```sh
