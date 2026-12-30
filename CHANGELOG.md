@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Android apps installed outside Google Play can get tokens.** The new optional secret `PLAY_INTEGRITY_APP_VERDICT=UNRECOGNIZED_VERSION` accepts an app that Google Play does not recognize; the package name, the signing certificate and the device verdict are still checked. Without it nothing changes. Copy the new `supabase/functions/app-check` and `supabase/functions/_shared/play_integrity.ts`, and redeploy `app-check`. See [Apps installed outside Google Play](https://github.com/Franklyn-R-Silva/supabase_app_check/blob/main/docs/platforms.md#apps-installed-outside-google-play). (#80)
+
 ## 0.1.2
 
 ### Fixes

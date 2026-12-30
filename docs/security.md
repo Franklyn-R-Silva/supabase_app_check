@@ -41,11 +41,12 @@ Realtime also caches a channel's policy result for the life of its socket or JWT
 
 ## Threat model
 
-**What it stops.** A script that has your anon key, and a repackaged copy of your app, but no Play Integrity verdict for your Play-signed app on a device Google trusts, and no App Attest key for your App ID on an Apple device. It gets no token, so policies that require `verified()` and functions that call `requireAppCheck()` refuse it.
+**What it stops.** A script that has your anon key, and a repackaged copy of your app, but no Play Integrity verdict for your app, signed with your certificate, on a device Google trusts, and no App Attest key for your App ID on an Apple device. It gets no token, so policies that require `verified()` and functions that call `requireAppCheck()` refuse it.
 
 **What it does not stop:**
 
 - **A rooted device that passes the device verdict you require.** `MEETS_BASIC_INTEGRITY` admits devices with an unlocked bootloader or no certification, so lowering `PLAY_INTEGRITY_DEVICE_VERDICT` to it lets them in. Google recommends Play Integrity as one signal of an anti-abuse strategy, not the only one.
+- **Any APK signed with your key, if you accept apps from outside Google Play.** With `PLAY_INTEGRITY_APP_VERDICT=UNRECOGNIZED_VERSION`, Google no longer vouches that the build is one it distributed: the certificate is the only proof that the app is yours. Old versions, and debug builds signed with that key, get tokens too, and so does anything signed by whoever gets hold of the key. A copy signed with another key is still refused (`certificate_mismatch`). See [Apps installed outside Google Play](platforms.md#apps-installed-outside-google-play).
 - **A compromised user account.** App Check says the request comes from your app, not who is using it: the session and your policies on `auth.uid()` still decide what a user can do. Auth's own endpoints (sign-up, sign-in) never call `verified()`, so App Check does not protect them.
 - **A token replayed within its lifetime.** A token is a bearer token, valid for 1 hour and bound to neither the device nor the request. Anyone who copies one off a genuine device, or runs a genuine device to hand tokens to scripts, can use it until it expires, and for up to 60 seconds more through `requireAppCheck()`'s cache. Deleting it ends it at once in RLS. For sensitive calls, use [limited-use tokens](recipes.md#limited-use-tokens-for-sensitive-calls), which the call uses up.
 - **A real browser, on the web.** A web token says a browser on one of your hostnames passed Cloudflare Turnstile, nothing about your app: anyone can get one from your web app in a browser, by hand or with a script driving a real browser. See [Web](platforms.md#web-cloudflare-turnstile).

@@ -23,6 +23,14 @@ export const DEVICE_VERDICTS = [
 
 export type DeviceVerdict = typeof DEVICE_VERDICTS[number];
 
+/** Weakest to strongest. Never UNEVALUATED: a replayed token gets it. */
+export const APP_VERDICTS = [
+  "UNRECOGNIZED_VERSION",
+  "PLAY_RECOGNIZED",
+] as const;
+
+export type AppVerdict = typeof APP_VERDICTS[number];
+
 /** Machine-readable reason a check failed, for the exchange endpoint's logs. */
 export type PlayIntegrityFailure =
   | "bad_token"
@@ -123,7 +131,7 @@ export interface DecodeInput {
   integrityToken: string;
   /** The app's package name: Google decodes the token for this package. */
   packageName: string;
-  /** A service account of the Google Cloud project linked to the app. */
+  /** A service account of the app's Google Cloud project. */
   serviceAccount: ServiceAccount;
   /** For tests. */
   fetch?: typeof globalThis.fetch;
@@ -179,13 +187,20 @@ export interface VerdictInput {
   /**
    * SHA-256 of the app signing certificate, base64url without padding, the
    * form Google uses in `certificateSha256Digest`. Play Console shows it in
-   * hex under App integrity > App signing.
+   * hex under App integrity > App signing; for an APK installed outside Google
+   * Play, it is the certificate `apksigner verify --print-certs` prints.
    */
   certificateSha256Digest: string;
   /** The `requestHash` the app passed to `StandardIntegrityTokenRequest`. */
   requestHash: string;
   /** Weakest device label to accept, or any stronger one. Defaults to MEETS_DEVICE_INTEGRITY. */
   requiredDeviceVerdict?: DeviceVerdict;
+  /**
+   * Weakest app verdict to accept. Defaults to PLAY_RECOGNIZED;
+   * UNRECOGNIZED_VERSION also accepts an app installed outside Google Play. The
+   * package name and the certificate are checked either way.
+   */
+  requiredAppVerdict?: AppVerdict;
   /** Defaults to now. */
   now?: Date;
 }
@@ -197,6 +212,7 @@ export function verifyVerdict({
   certificateSha256Digest,
   requestHash,
   requiredDeviceVerdict = "MEETS_DEVICE_INTEGRITY",
+  requiredAppVerdict = "PLAY_RECOGNIZED",
   now = new Date(),
 }: VerdictInput): void {
   // Fail closed: a missing challenge would otherwise match a token without one.
@@ -217,7 +233,11 @@ export function verifyVerdict({
   // Google clears the verdicts (UNEVALUATED, no device verdict) of a token
   // decoded repeatedly, not necessarily on the second decode: the replay guard
   // is the single-use challenge in requestHash (#12).
-  check(app.appRecognitionVerdict === "PLAY_RECOGNIZED", "app_not_recognized");
+  check(
+    APP_VERDICTS.slice(APP_VERDICTS.indexOf(requiredAppVerdict))
+      .some((verdict) => verdict === app.appRecognitionVerdict),
+    "app_not_recognized",
+  );
   check(app.packageName === packageName, "package_mismatch");
   const digests = app.certificateSha256Digest;
   check(

@@ -11,6 +11,7 @@ import {
   assertThrows,
 } from "jsr:@std/assert@1.0.19";
 import {
+  type AppVerdict,
   decodeIntegrityToken,
   type DeviceVerdict,
   PlayIntegrityError,
@@ -44,6 +45,7 @@ const payload = () => ({
 const verify = (
   p: unknown,
   requiredDeviceVerdict?: DeviceVerdict,
+  requiredAppVerdict?: AppVerdict,
 ) =>
   verifyVerdict({
     payload: p,
@@ -51,6 +53,7 @@ const verify = (
     certificateSha256Digest: DIGEST,
     requestHash: REQUEST_HASH,
     requiredDeviceVerdict,
+    requiredAppVerdict,
     now: NOW,
   });
 
@@ -58,8 +61,12 @@ function assertFails(
   reason: PlayIntegrityFailure,
   p: unknown,
   required?: DeviceVerdict,
+  requiredApp?: AppVerdict,
 ) {
-  const error = assertThrows(() => verify(p, required), PlayIntegrityError);
+  const error = assertThrows(
+    () => verify(p, required, requiredApp),
+    PlayIntegrityError,
+  );
   assertEquals(error.reason, reason);
 }
 
@@ -147,6 +154,35 @@ Deno.test("rejects an app Google Play does not recognize", () => {
   const p = payload();
   p.appIntegrity.appRecognitionVerdict = "UNRECOGNIZED_VERSION";
   assertFails("app_not_recognized", p);
+});
+
+Deno.test("UNRECOGNIZED_VERSION, when asked for, accepts only your own signed app", () => {
+  const unrecognized = () => {
+    const p = payload();
+    p.appIntegrity.appRecognitionVerdict = "UNRECOGNIZED_VERSION";
+    return p;
+  };
+  const fails = (reason: PlayIntegrityFailure, p: unknown) =>
+    assertFails(reason, p, undefined, "UNRECOGNIZED_VERSION");
+
+  verify(unrecognized(), undefined, "UNRECOGNIZED_VERSION");
+  verify(payload(), undefined, "UNRECOGNIZED_VERSION"); // PLAY_RECOGNIZED
+
+  let p = unrecognized();
+  p.appIntegrity.certificateSha256Digest = ["another-digest"];
+  fails("certificate_mismatch", p);
+  p = unrecognized();
+  p.appIntegrity.packageName = "com.attacker.app";
+  fails("package_mismatch", p);
+  p = unrecognized();
+  p.deviceIntegrity.deviceRecognitionVerdict = ["MEETS_BASIC_INTEGRITY"];
+  fails("device_not_trusted", p);
+  // Neither is a verdict on the app, even next to the right certificate.
+  for (const verdict of ["UNEVALUATED", undefined]) {
+    p = payload();
+    (p.appIntegrity as Record<string, unknown>).appRecognitionVerdict = verdict;
+    fails("app_not_recognized", p);
+  }
 });
 
 Deno.test("rejects a replayed token", () => {
